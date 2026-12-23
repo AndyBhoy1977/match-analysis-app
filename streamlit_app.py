@@ -1,0 +1,753 @@
+"""Match analysis: shape, possession, rest and results. The code is public; the data and team details are not."""
+
+from __future__ import annotations
+
+import html
+import io
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+import yaml
+
+from app import data, look, pitch, schedule, store
+from app.look import T
+
+st.set_page_config(page_title="Match analysis", page_icon="⚽", layout="wide")
+look.use(None)
+look.css()
+store.gate()
+try:
+    SETTINGS = yaml.safe_load(store.text("settings.yaml")[0]) or {}
+    RAW, VERSION = store.table("fixtures.csv")
+except store.StoreError as e:
+    st.error(str(e))
+    st.stop()
+TEAM = SETTINGS.get("team") or "The team"
+look.use(SETTINGS.get("colours"))
+look.css()
+THREE, FOUR = T("one"), T("two")
+BACK = alt.Scale(domain=["Back three", "Back four"], range=[THREE, FOUR])
+
+
+# ---------------------------------------------------------------- helpers
+def cfg(ch):
+    return (ch.configure(background=T("bg")).configure_view(strokeWidth=0)
+            .configure_axis(labelColor=T("muted"), titleColor=T("muted"), gridColor=T("grid"), domainColor=T("grid"),
+                            tickColor=T("grid"), labelFontSize=12, titleFontSize=12)
+            .configure_legend(labelColor=T("ink"), titleColor=T("muted"), labelFontSize=12, orient="top")
+            .configure_title(color=T("ink"), fontSize=15, anchor="start"))
+
+
+def note(text: str, title: str = "How to read this"):
+    with st.expander(title):
+        st.markdown(text)
+
+
+def table(df: pd.DataFrame):
+    st.dataframe(df, hide_index=True, width="stretch", column_config={
+        c: st.column_config.NumberColumn(format="%.2f") for c in df.columns if c.endswith("a game")} | {
+        "Possession %": st.column_config.NumberColumn(format="%.0f")})
+
+
+def certainty(g: pd.DataFrame, by: str, a: str, b: str):
+    """One line on how surprising each gap would be if the split made no difference."""
+    x, y = g[g[by] == a], g[g[by] == b]
+    pts, ga = data.shuffle_test(x["points"], y["points"]), data.shuffle_test(x["ga"], y["ga"])
+    st.markdown(f"**How sure can we be?** If this split made no difference, a gap this big in points would turn up "
+                f"{data.odds(pts)}, and in goals conceded {data.odds(ga)}. The app checks several splits, which makes "
+                "a chance finding more likely than those figures suggest.")
+
+
+def go(page: str):
+    st.session_state["page"] = page
+
+
+def record(g):
+    c = g["result"].value_counts()
+    return f"{c.get('Won', 0)}-{c.get('Drawn', 0)}-{c.get('Lost', 0)}"
+
+
+def footer():
+    if SETTINGS.get("disclaimer"):
+        st.divider()
+        st.caption(SETTINGS["disclaimer"])
+
+
+# ---------------------------------------------------------------- data and sidebar
+EXTRAS = data.extra_columns(RAW)
+ALL = data.add_measures(data.prepare(RAW), EXTRAS)
+_f = schedule.flags(ALL)
+ALL["days_rest"] = _f["days_rest"].to_numpy()
+ALL["rest"] = ALL["days_rest"].map(lambda d: None if pd.isna(d) else "4 days or fewer" if d <= 4 else "5 days or more")
+
+st.sidebar.title("Match analysis")
+PAGES = ["Start here", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Fixture load", "Game by game", "Squad minutes", "Availability",
+         "Glossary"]
+page = st.sidebar.radio("Page", PAGES, key="page")
+
+GAME_PAGES = ("Start here", "Compare", "Pitch", "Pitch", "Formations", "Possession", "Game by game")
+if page in GAME_PAGES:
+    comps = list(dict.fromkeys(ALL.loc[ALL["result"].notna(), "competition"]))
+    pick = st.sidebar.multiselect("Competitions", comps, default=["League One"] if "League One" in comps else comps,
+                                  key="comps")
+    venue = st.sidebar.radio("Venue", ["All", "Home", "Away"], horizontal=True, key="venue")
+else:
+    pick, venue = None, "All"
+G = ALL[ALL["result"].notna()].copy()
+if pick is not None:
+    G = G[G["competition"].isin(pick)]
+if venue != "All":
+    G = G[G["venue"] == venue.lower()]
+SHAPED = G[G["back"].notna()]
+c = st.sidebar.columns(2)
+if c[0].button("Refresh", width="stretch", help="Load changes your teammates have saved"):
+    store.refresh()
+    st.rerun()
+if c[1].button("Lock", width="stretch"):
+    st.session_state.clear()
+    st.rerun()
+
+if page in GAME_PAGES and G.empty:
+    st.title(page)
+    st.info("No games match these filters. Add a competition or change the venue in the sidebar.")
+    footer()
+    st.stop()
+
+
+def results_chart(d: pd.DataFrame, height=330):
+    """Every game: possession across, result down, coloured by back line. Same-spot games are nudged apart."""
+    d = d[d["possession_pct"].notna() & d["back"].notna()].sort_values("possession_pct").copy()
+    d["game"] = d["opponent"] + " " + d["score"]
+    d["day"] = d["date"].dt.strftime("%d %b %Y")
+    lane = {"Won": 3, "Drawn": 2, "Lost": 1}
+    d["y"] = d["result"].map(lane) + d.groupby("result").cumcount().mod(3).map({0: 0, 1: .2, 2: -.2})
+    tip = [alt.Tooltip("game", title="Game"), alt.Tooltip("day", title="Date"), "venue", "formation",
+           alt.Tooltip("opponent_formation", title="opponent formation"), alt.Tooltip("possession_pct", title="possession %")]
+    lo, hi = min(20, d["possession_pct"].min() - 3), max(80, d["possession_pct"].max() + 3)
+    x = lambda f: alt.X(f, title=f"{TEAM} possession (%)", scale=alt.Scale(domain=[lo, hi], zero=False),
+                        axis=alt.Axis(grid=False, values=list(range(0, 101, 10))))
+    y = alt.Y("y:Q", title=None, scale=alt.Scale(domain=[.5, 3.5]), axis=alt.Axis(
+        values=[1, 2, 3], labelExpr="datum.value == 3 ? 'Won' : datum.value == 2 ? 'Drawn' : 'Lost'",
+        labelColor=T("ink"), labelFontSize=14, ticks=False, domain=False))
+    rule = alt.Chart(pd.DataFrame({"x": [50]})).mark_rule(color=T("muted"), strokeDash=[4, 4]).encode(x=x("x:Q"))
+    pts = alt.Chart(d).mark_point(size=210, filled=True, opacity=1).encode(
+        x=x("possession_pct:Q"), y=y, tooltip=tip,
+        color=alt.Color("back:N", title=None, scale=BACK), shape=alt.Shape("back:N", title=None, scale=alt.Scale(
+            domain=["Back three", "Back four"], range=["triangle-up", "circle"])))
+    st.altair_chart(cfg((rule + pts).properties(height=height)), width="stretch")
+    st.caption("Each marker is one game. Tap or hover to see which. The dashed line is half the ball.")
+
+
+# ---------------------------------------------------------------- pages
+if page == "Start here":
+    look.banner(SETTINGS.get("banner") or TEAM)
+    st.title(SETTINGS.get("title") or "What goes with the results?")
+    st.markdown("This app puts each game's shape, possession and rest next to the result. It uses public match data, "
+                "so it raises questions for the video and the staff. It doesn't give final answers.")
+    last = G.iloc[-1]
+    k = st.columns(4)
+    k[0].metric("Games", len(G))
+    k[1].metric("Won-drawn-lost", record(G))
+    k[2].metric("Points a game", f"{G['points'].mean():.2f}")
+    k[3].metric(f"Latest: {last['opponent']}", last["score"], help=f"{TEAM} score first")
+    three, four = (SHAPED[SHAPED["back"] == b] for b in ("Back three", "Back four"))
+    if len(three) and len(four):
+        st.subheader("Shape is the clearest split" if data.shuffle_test(three["points"], four["points"]) is not None and
+                     abs(three["points"].mean() - four["points"].mean()) >= 0.75 else "Back three and back four")
+        st.markdown(f"With a back four, {TEAM} took **{four['points'].mean():.2f} points a game** and conceded "
+                    f"{four['ga'].mean():.2f} ({len(four)} games). With a back three it was "
+                    f"**{three['points'].mean():.2f}** and {three['ga'].mean():.2f} ({len(three)} games).")
+        results_chart(SHAPED)
+    nxt = ALL[ALL["result"].isna()]
+    if len(nxt):
+        st.subheader("Next up")
+        f = schedule.flags(ALL)
+        u = f[f["result"].isna()].head(5)
+        table(pd.DataFrame({"Date": u["date"].dt.strftime("%a %d %b"), "Opponent": u["opponent"],
+                            "Venue": u["venue"].str.title(), "Competition": u["competition"],
+                            "Days since last match": u["days_rest"].astype("Int64")}))
+    st.subheader("Where to go next")
+    tiles = [("Compare", "Put any two games, or two groups of games, side by side."),
+             ("Pitch", "Starting shapes, regular line-ups and shots, drawn on a pitch."),
+             ("Add a match", "Type in a result, or upload a file with your own measures."),
+             ("Formations", "Back three against back four, with rest taken into account."),
+             ("Possession", "Results with more of the ball, and with less."),
+             ("Fixture load", "Busy runs so far, and the ones still to come."),
+             ("Squad minutes", "Who has carried the league minutes.")]
+    cols = st.columns(2)
+    for i, (t, body) in enumerate(tiles):
+        with cols[i % 2]:
+            st.markdown(f"<div style='background:{T('panel')};border-radius:8px;padding:14px 16px;margin-bottom:8px'>"
+                        f"<b style='color:{T('ink')}'>{html.escape(t)}</b><br><span style='color:{T('muted')};"
+                        f"font-size:14px'>{html.escape(body)}</span></div>", unsafe_allow_html=True)
+            st.button(f"Open {t}", key=f"go_{i}", on_click=go, args=(t,), width="stretch")
+
+elif page == "Compare":
+    st.title("Compare")
+    M = data.measures(G, EXTRAS)
+    t1, t2, t3, t4 = st.tabs(["Two games", "Two groups", "Any two measures", "Over the season"])
+    label = lambda j: f"{G.loc[j, 'date']:%d %b %Y} · {G.loc[j, 'opponent']} ({G.loc[j, 'venue']}) · {G.loc[j, 'score']}"
+    fmt = lambda v: "Not recorded" if pd.isna(v) else f"{v:.2f}".rstrip("0").rstrip(".")
+    with t1:
+        if len(G) < 2:
+            st.info("You need at least two games. Change the filters in the sidebar.")
+        else:
+            opts = list(G.index[::-1])
+            c = st.columns(2)
+            a = c[0].selectbox("Game A", opts, format_func=label, key="game_a")
+            b = c[1].selectbox("Game B", opts, index=1, format_func=label, key="game_b")
+            A, B = G.loc[a], G.loc[b]
+            na, nb = f"A: {A['opponent']}", f"B: {B['opponent']}"
+            avg = G[list(M)].mean()
+            text = lambda v: "Not recorded" if v is None or pd.isna(v) or v == "" else str(v)
+            rows = [{"Measure": n, na: text(A[k]), nb: text(B[k]), "Average": ""} for n, k in (
+                ("Result", "result"), ("Score", "score"), ("Venue", "venue"), ("Shape", "formation"),
+                ("Opponent shape", "opponent_formation"))]
+            rows += [{"Measure": n, na: fmt(A[k]), nb: fmt(B[k]), "Average": fmt(avg[k])} for k, n in M.items()]
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=36 * len(rows) + 40)
+            st.caption(f"Average = all {len(G)} games in the current filters.")
+            st.subheader("Against the season's range")
+            pos = []
+            for k, n in M.items():
+                lo, hi = G[k].min(), G[k].max()
+                for who, r in ((na, A), (nb, B)):
+                    if pd.notna(r[k]) and hi > lo:
+                        pos.append({"Measure": n, "Game": who, "at": (r[k] - lo) / (hi - lo), "Value": fmt(r[k]),
+                                    "Lowest": fmt(lo), "Highest": fmt(hi)})
+            if pos:
+                order = list(dict.fromkeys(x["Measure"] for x in pos))
+                y = alt.Y("Measure:N", sort=order, title=None, axis=alt.Axis(labelColor=T("ink"), labelLimit=220, grid=True))
+                ch = alt.Chart(pd.DataFrame(pos)).mark_point(size=170, filled=True, opacity=.9).encode(
+                    y=y, x=alt.X("at:Q", title=None, scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(
+                        values=[0, 1], labelExpr="datum.value == 0 ? 'season low' : 'season high'", grid=False)),
+                    color=alt.Color("Game:N", title=None, scale=alt.Scale(domain=[na, nb], range=[THREE, FOUR])),
+                    shape=alt.Shape("Game:N", title=None, scale=alt.Scale(domain=[na, nb], range=["triangle-up", "circle"])),
+                    tooltip=["Game", "Measure", "Value", "Lowest", "Highest"])
+                st.altair_chart(cfg(ch.properties(height=34 * len(order) + 60)), width="stretch")
+                st.caption("Each marker shows where that game sits between the lowest and highest value. Higher isn't always better.")
+    with t2:
+        SPLITS = {"Back line": "back", "Formation": "formation", "Opponent formation": "opponent_formation", "Venue": "venue",
+                  "Days since last match": "rest", "Possession": "ball", "Result": "result", "Competition": "competition"}
+        ok = {n: k for n, k in SPLITS.items() if G[k].nunique() > 1}
+        if not ok:
+            st.info("These games can't be split into two groups. Change the filters in the sidebar.")
+        else:
+            by = ok[st.selectbox("Split the games by", list(ok), key="split")]
+            vals = list(G[by].value_counts().index)
+            c = st.columns(2)
+            ga = c[0].selectbox("Group A", vals, key=f"ga_{by}")
+            gb = c[1].selectbox("Group B", [v for v in vals if v != ga], key=f"gb_{by}")
+            X, Y = G[G[by] == ga], G[G[by] == gb]
+            rows = [{"Measure": n, ga: fmt(X[k].mean()), gb: fmt(Y[k].mean()),
+                     "Difference (A minus B)": "" if pd.isna(X[k].mean() - Y[k].mean()) else f"{X[k].mean() - Y[k].mean():+.2f}",
+                     "Games with data": f"{X[k].count()} v {Y[k].count()}"} for k, n in M.items()]
+            st.markdown(f"**{ga}:** {len(X)} games, {record(X)}. **{gb}:** {len(Y)} games, {record(Y)}.")
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=36 * len(rows) + 40)
+            st.caption("Averages per game. Won-drawn-lost is shown above the table.")
+            m = st.selectbox("Show every game for", list(M), format_func=M.get, key="gm",
+                             index=list(M).index("ga") if "ga" in M else 0)
+            d = pd.concat([X, Y]).dropna(subset=[m]).copy()
+            if len(d):
+                d["game"], d["n"] = d["opponent"] + " " + d["score"], d.groupby([by, m]).cumcount()
+                whole = bool((d[m] % 1 == 0).all())
+                ax = alt.Axis(format="d", tickMinStep=1) if whole else alt.Axis()
+                for g_, colour in ((ga, THREE), (gb, FOUR)):
+                    q = d[d[by] == g_]
+                    if q.empty:
+                        continue
+                    ch = alt.Chart(q).mark_circle(size=120, opacity=1, color=colour).encode(
+                        x=alt.X(f"{m}:Q", title=M[m], axis=ax, scale=alt.Scale(
+                            domain=[float(d[m].min()), float(d[m].max()) + (0 if d[m].nunique() > 1 else 1)], padding=16)),
+                        y=alt.Y("n:Q", title=None, axis=None, scale=alt.Scale(domain=[-1, max(4, int(d["n"].max()) + 1)])),
+                        tooltip=[alt.Tooltip("game", title="Game"), alt.Tooltip(m, title=M[m]), "formation", "venue"])
+                    st.altair_chart(cfg(ch.properties(height=240, title=f"{g_}: average {fmt(q[m].mean())}")), width="stretch")
+                p = data.shuffle_test(X[m].dropna(), Y[m].dropna())
+                st.markdown("**How sure can we be?** " + ("There are too few games in one group to check." if p is None else
+                            f"If the split made no difference, a gap this big would turn up {data.odds(p)}. "
+                            "The more splits you try, the more likely one looks interesting by chance."))
+    with t3:
+        keys = list(M)
+        if len(keys) < 2:
+            st.info("You need at least two measures with data.")
+        else:
+            c = st.columns(3)
+            xk = c[0].selectbox("Across", keys, format_func=M.get, key="xk", index=keys.index("possession_pct") if "possession_pct" in keys else 0)
+            yk = c[1].selectbox("Up", [k for k in keys if k != xk], format_func=M.get, key="yk")
+            cn = c[2].selectbox("Colour by", ["Back line", "Result", "Venue", "Days since last match"], key="ck")
+            ck = {"Back line": "back", "Result": "result", "Venue": "venue", "Days since last match": "rest"}[cn]
+            d = G.dropna(subset=[xk, yk]).copy()
+            if d.empty:
+                st.info("No game has both of these measures.")
+            else:
+                d["game"], d[ck] = d["opponent"] + " " + d["score"], d[ck].fillna("Not recorded")
+                axis = lambda c_: alt.Axis(format="d", tickMinStep=1) if (d[c_] % 1 == 0).all() else alt.Axis()
+                scale = BACK if ck == "back" and d[ck].isin(BACK.domain).all() else alt.Scale(range=[THREE, FOUR, "#E07A6A", "#9AA0A6"])
+                ch = alt.Chart(d).mark_circle(size=170, opacity=.9).encode(
+                    x=alt.X(f"{xk}:Q", title=M[xk], axis=axis(xk), scale=alt.Scale(zero=False, padding=16)),
+                    y=alt.Y(f"{yk}:Q", title=M[yk], axis=axis(yk), scale=alt.Scale(zero=False, padding=16)),
+                    color=alt.Color(f"{ck}:N", title=None, scale=scale),
+                    tooltip=[alt.Tooltip("game", title="Game"), alt.Tooltip(xk, title=M[xk]), alt.Tooltip(yk, title=M[yk]), "formation"])
+                st.altair_chart(cfg(ch.properties(height=380)), width="stretch")
+                st.caption(f"{len(d)} of {len(G)} games have both measures. Games with the same values sit on top of each other.")
+
+    with t4:
+        c = st.columns(2)
+        k_ = c[0].selectbox("Measure", list(M), format_func=M.get, key="over")
+        n_ = c[1].slider("Games in the rolling average", 2, 10, 5, key="roll")
+        d = G.dropna(subset=[k_]).sort_values("date").copy()
+        d["game"], d["avg"] = d["opponent"] + " " + d["score"], d[k_].rolling(n_).mean()
+        d["back"] = d["back"].fillna("Not recorded")
+        xs = alt.X("date:T", title=None, axis=alt.Axis(format="%d %b", grid=False))
+        pts = alt.Chart(d).mark_circle(size=130, opacity=.9).encode(
+            x=xs, y=alt.Y(f"{k_}:Q", title=M[k_], scale=alt.Scale(zero=False, padding=14)),
+            color=alt.Color("back:N", title=None, scale=alt.Scale(domain=["Back three", "Back four", "Not recorded"],
+                                                                  range=[THREE, FOUR, "#9AA0A6"])),
+            tooltip=[alt.Tooltip("game", title="Game"), alt.Tooltip(k_, title=M[k_]), "formation"])
+        ln = alt.Chart(d.dropna(subset=["avg"])).mark_line(color=T("ink"), strokeWidth=2.5).encode(x=xs, y="avg:Q")
+        st.altair_chart(cfg((ln + pts).properties(height=360)), width="stretch")
+        st.caption(f"Dots are games. The line is the average of the last {n_} games with this measure.")
+
+elif page == "Pitch":
+    st.title("Pitch")
+    t1, t2, t3, t4 = st.tabs(["Game shapes", "Back three v back four", "Regular line-ups", "Shot map"])
+    with t1:
+        D = G[G["back"].notna()]
+        if D.empty:
+            st.info("No shapes recorded for these games. Change the filters in the sidebar.")
+        else:
+            j = st.selectbox("Game", list(D.index[::-1]), key="pitch_game", format_func=lambda j:
+                             f"{G.loc[j, 'date']:%d %b %Y} · {G.loc[j, 'opponent']} ({G.loc[j, 'venue']}) · {G.loc[j, 'score']}")
+            r = D.loc[j]
+            theirs = r["opponent_formation"] if isinstance(r["opponent_formation"], str) else "shape not recorded"
+            a, b = st.columns([3, 2])
+            with a:
+                if not pitch.matchup(r["formation"], r["opponent_formation"], TEAM, r["opponent"]):
+                    st.info("This shape can't be drawn. It needs to add up to ten outfield players, such as 4-2-3-1.")
+            with b:
+                st.markdown(f"<span style='color:{THREE}'>●</span> **{html.escape(TEAM)}** {html.escape(str(r['formation']))}, attacking up  \n"
+                            f"<span style='color:{FOUR}'>■</span> **{html.escape(str(r['opponent']))}** {html.escape(theirs)}, attacking down",
+                            unsafe_allow_html=True)
+                st.metric("Score", r["score"], f"{r['ht_score']} at half-time" if isinstance(r["ht_score"], str) else None,
+                          delta_color="off", delta_arrow="off")
+                st.metric("Possession", "Not recorded" if pd.isna(r["possession_pct"]) else f"{r['possession_pct']:.0f}%")
+            st.caption("Textbook positions for each starting shape. They don't show where players stood or how the shape moved.")
+    with t2:
+        M2 = data.measures(G, EXTRAS)
+        c = st.columns(2)
+        for col, back, key in ((c[0], "Back three", "one"), (c[1], "Back four", "two")):
+            d = SHAPED[SHAPED["back"] == back]
+            with col:
+                st.subheader(back)
+                if d.empty:
+                    st.info("No games in the current filters.")
+                    continue
+                top = d["formation"].value_counts().index[0]
+                pitch.shape(top, key, f"{back}, most often {top}")
+                st.markdown(f"**{len(d)} games, {record(d)}.** Most often a {top}.")
+                m = st.columns(2)
+                m[0].metric("Points a game", f"{d['points'].mean():.2f}")
+                m[1].metric("Conceded a game", f"{d['ga'].mean():.2f}")
+                if d["ht_ga"].notna().any():
+                    m[0].metric("Conceded, first half", int(d["ht_ga"].sum()))
+                    m[1].metric("Conceded, second half", int(d["sh_ga"].sum()))
+        q = SHAPED.assign(opp=SHAPED["opponent_formation"].map(data.back_line)).dropna(subset=["opp"])
+        if len(q):
+            st.subheader("Shape against shape")
+            h = q.groupby(["back", "opp"]).agg(games=("points", "size"), pts=("points", "mean"), ga=("ga", "mean")).reset_index()
+            h["label"] = h.apply(lambda v: f"{v.pts:.2f} pts · {v.games} game{'' if v.games == 1 else 's'}", axis=1)
+            e = alt.Chart(h).encode(x=alt.X("opp:N", title="opponent", axis=alt.Axis(labelAngle=0, labelColor=T("ink"), orient="top")),
+                                    y=alt.Y("back:N", title=TEAM, axis=alt.Axis(labelColor=T("ink"))))
+            box = e.mark_rect(cornerRadius=6, stroke=T("bg"), strokeWidth=6).encode(
+                color=alt.Color("pts:Q", legend=None, scale=alt.Scale(domain=[0, 3], range=[T("panel"), T("accent")])),
+                tooltip=[alt.Tooltip("games", title="Games"), alt.Tooltip("pts", title="Points a game", format=".2f"),
+                         alt.Tooltip("ga", title="Conceded a game", format=".2f")])
+            txt = e.mark_text(fontSize=15, fontWeight=600).encode(text="label:N", color=alt.condition(
+                "datum.pts > 1.6", alt.value(T("bg")), alt.value(T("ink"))))
+            st.altair_chart(cfg((box + txt).properties(height=230)), width="stretch")
+            st.caption("Points a game for each pairing of back lines. Check the number of games before reading much into one box.")
+    with t3:
+        try:
+            lu = store.table("lineups.csv")[0]
+        except store.StoreError:
+            lu = pd.DataFrame()
+        if lu.empty:
+            st.info("No line-ups saved yet. Add one under Add a match, in Edit the tables.")
+        else:
+            c = st.columns(min(2, lu["lineup"].nunique()))
+            for n, (name, d) in enumerate(lu.groupby("lineup", sort=False)):
+                d = d.assign(order=pd.to_numeric(d["order"], errors="coerce")).sort_values("order")
+                with c[n % len(c)]:
+                    st.subheader(name)
+                    st.markdown(f"Main shape: {d['shape'].iloc[0]}")
+                    ps = [{"name": x.player, "starts": pd.to_numeric(x.starts, errors="coerce"),
+                           "out_of": pd.to_numeric(x.out_of, errors="coerce"), "gone": x.left_club == "yes"} for x in d.itertuples()]
+                    if not pitch.lineup(d["shape"].iloc[0], ps, f"{name}: " + ", ".join(p["name"] for p in ps)):
+                        st.info("This line-up can't be drawn. It needs 11 players and a shape such as 4-2-3-1.")
+            st.caption("The number is games started, and the ring shows it as a share of the matches. Grey players have left the club. "
+                       "All competitions, so periods can reach into last season.")
+    with t4:
+        try:
+            sh_ = data.clean_shots(store.table("shots.csv")[0])[0]
+        except store.StoreError:
+            sh_ = pd.DataFrame(columns=["date", "team", "x", "y", "xg", "goal"])
+        sh_ = sh_[sh_["date"].isin(set(G["date"].dt.strftime("%Y-%m-%d")))] if len(sh_) else sh_
+        if sh_.empty:
+            st.info("No shot locations yet. When you have event data, upload a shots file under Add a match and the map appears here.")
+        else:
+            opp_ = dict(zip(G["date"].dt.strftime("%Y-%m-%d"), G["opponent"]))
+            c = st.columns(2)
+            who = c[0].radio("Shots by", ["us", "them"], horizontal=True, format_func={"us": TEAM, "them": "Opponents"}.get, key="who")
+            pickd = c[1].selectbox("Games", ["All"] + sorted(sh_["date"].unique(), reverse=True), key="shot_game",
+                                   format_func=lambda v: "All games" if v == "All" else f"{v} · {opp_.get(v, '')}")
+            d = sh_[(sh_["team"] == who) & ((pickd == "All") | (sh_["date"] == pickd))]
+            pitch.shots([{"x": v.x, "y": v.y, "xg": None if pd.isna(v.xg) else v.xg, "goal": v.goal == "yes"} for v in d.itertuples()],
+                        f"{len(d)} shots, {int((d['goal'] == 'yes').sum())} goals")
+            k = st.columns(3)
+            k[0].metric("Shots", len(d))
+            k[1].metric("Goals", int((d["goal"] == "yes").sum()))
+            k[2].metric("xG", f"{d['xg'].sum():.2f}" if d["xg"].notna().any() else "Not recorded")
+            st.caption("Filled = goal. A bigger circle is a better chance, where xG is recorded. Both teams are drawn attacking up the page.")
+
+elif page == "Formations":
+    st.title("Formations")
+    st.caption("Starting shapes, and the results that came with them. Use the sidebar to change competition or venue.")
+    if SHAPED.empty:
+        st.info("No formations recorded for these games.")
+    else:
+        n = SHAPED["formation"].value_counts()
+        k = st.columns(3)
+        k[0].metric("Most used", n.index[0], f"{n.iloc[0]} of {len(SHAPED)} games", delta_color="off", delta_arrow="off")
+        k[1].metric("Shapes used", len(n))
+        k[2].metric("Changed from the game before", f"{int(SHAPED['formation'].ne(SHAPED['formation'].shift()).iloc[1:].sum())}"
+                    f" of {len(SHAPED) - 1}")
+        st.subheader("Back three or back four")
+        table(data.summary(SHAPED, "back", ["Back four", "Back three"]))
+        results_chart(SHAPED)
+        if SHAPED["back"].nunique() == 2:
+            certainty(SHAPED, "back", "Back three", "Back four")
+        halves = SHAPED[SHAPED["ht_ga"].notna()].groupby("back")[["ht_ga", "sh_ga"]].mean().reindex(["Back four", "Back three"]).dropna()
+        if len(halves) == 2:
+            st.subheader("When are goals conceded?")
+            table(pd.DataFrame({"Group": halves.index, "First half, a game": halves["ht_ga"].round(2),
+                                "Second half, a game": halves["sh_ga"].round(2)}))
+            st.caption("Grouped by starting shape. It may have changed before the second-half goals.")
+        st.subheader("Does rest explain it?")
+        r = SHAPED.dropna(subset=["days_rest"]).copy()
+        r["group"] = r["back"] + r["days_rest"].map(lambda d: ", 4 days or fewer" if d <= 4 else ", 5 days or more")
+        table(data.summary(r, "group", [b + s for s in (", 4 days or fewer", ", 5 days or more")
+                                        for b in ("Back four", "Back three")]))
+        st.subheader("Each formation")
+        table(data.summary(SHAPED, "formation", list(n.index)))
+        note("- These are starting shapes. They don't show changes during a game.\n"
+             "- The head coach picks a shape for a reason. A back three may be used against stronger opponents or when "
+             "players are missing, and that could explain the results.\n"
+             + (f"- {SETTINGS['shape_note']}\n" if SETTINGS.get("shape_note") else "") +
+             "- Some groups hold only a few games. Check the Games column first.", "Before you blame the shape")
+
+elif page == "Possession":
+    st.title("Possession")
+    st.caption(f"How results changed with {TEAM}'s share of the ball.")
+    P = G[G["possession_pct"].notna()]
+    if P.empty:
+        st.info("No possession recorded for these games.")
+    else:
+        table(data.summary(P, "ball", ["Under 50%", "Exactly 50%", "Over 50%"]))
+        results_chart(P)
+        if {"Under 50%", "Over 50%"} <= set(P["ball"]):
+            certainty(P, "ball", "Under 50%", "Over 50%")
+        st.subheader("Shape and possession together")
+        s = P[P["back"].notna()].copy()
+        s["group"] = s["back"] + s["possession_pct"].map(lambda p: ", under half the ball" if p < 50 else ", half or more")
+        table(data.summary(s, "group", [b + x for x in (", under half the ball", ", half or more")
+                                        for b in ("Back four", "Back three")]))
+        note("Low possession doesn't cause wins. A team that is losing often gets more of the ball because the opponent "
+             "sits deeper, so the score can drive possession as well as the other way round. Testing this properly "
+             "needs possession while the score was level.")
+
+elif page == "Fixture load":
+    st.title("Fixture load")
+    st.caption("All competitions. A busy schedule is a fact about the fixture list, not about any one player.")
+    d = st.radio("What counts as congested", ["96h", "8d"], horizontal=True, key="defn",
+                 format_func={"96h": "Under 96 hours since the last kick-off", "8d": "Third game in 8 days"}.get)
+    f = schedule.flags(ALL, d)
+    f["status"] = f["congested"].map({True: "Congested", False: "Not congested"})
+    f["when"] = f["result"].notna().map({True: "Played", False: "To come"})
+    f["day"], f["rest"] = f["date"].dt.strftime("%a %d %b %Y"), f.apply(schedule.label, axis=1)
+    f["shown"] = f["score"].fillna("to come")
+    f["games_21d"] = [int(((f["date"] > x - pd.Timedelta(days=21)) & (f["date"] <= x)).sum()) for x in f["date"]]
+    todo = f[f["result"].isna()]
+    k = st.columns(3)
+    k[0].metric("Congested so far", f"{int(f.loc[f['result'].notna(), 'congested'].sum())} of {int(f['result'].notna().sum())}")
+    k[1].metric("Congested to come", f"{int(todo['congested'].sum())} of {len(todo)}")
+    k[2].metric("Most games in 21 days", int(f["games_21d"].max()), f"to {f.loc[f['games_21d'].idxmax(), 'date']:%d %b}",
+                delta_color="off", delta_arrow="off")
+    x = alt.X("date:T", title=None, axis=alt.Axis(format="%b", tickCount="month"))
+    enc = dict(x=x, y=alt.Y("competition:N", title=None, sort=["League One", "EFL Cup", "EFL Trophy", "FA Cup"]),
+               color=alt.Color("status:N", title=None, scale=alt.Scale(domain=["Congested", "Not congested"],
+                                                                        range=[THREE, FOUR])),
+               tooltip=[alt.Tooltip("day", title="Date"), "opponent", "venue", alt.Tooltip("shown", title="Score"),
+                        "rest", alt.Tooltip("games_21d", title="Games in 21 days")])
+    ch = alt.Chart(f[f["result"].notna()]).mark_point(size=140, filled=True, opacity=1).encode(**enc) + \
+        alt.Chart(todo).mark_point(size=140, filled=False, strokeWidth=2.2).encode(**enc)
+    st.altair_chart(cfg(ch.properties(height=250)), width="stretch")
+    st.caption("Filled = played. Hollow = to come.")
+    st.subheader("Games in the last 21 days")
+    line = alt.Chart(f).mark_line(color=T("muted"), interpolate="step-after").encode(x=x, y=alt.Y(
+        "games_21d:Q", title="games in 21 days", axis=alt.Axis(format="d", tickMinStep=1)))
+    pt = alt.Chart(f).mark_point(size=70, filled=True, opacity=1).encode(x=x, y="games_21d:Q", color=enc["color"],
+                                                                          tooltip=enc["tooltip"])
+    st.altair_chart(cfg((line + pt).properties(height=230)), width="stretch")
+    st.subheader("League results")
+    lg = f[(f["competition"] == "League One") & f["result"].notna()]
+    table(data.summary(lg, "status", ["Congested", "Not congested"]))
+    if lg["status"].nunique() == 2:
+        certainty(lg, "status", "Congested", "Not congested")
+    b = schedule.runs(f)
+    if len(b):
+        st.subheader("Congested runs")
+        b = b.sort_values("start", ascending=False)
+        table(pd.DataFrame({"Dates": b["start"].dt.strftime("%d %b") + " to " + b["end"].dt.strftime("%d %b"),
+                            "Games": b["games"], "Days": b["days"], "Opponents": b["opponents"]}))
+    note("The **96-hour** rule follows Bridle & Bishop (2026). The **third game in 8 days** rule follows Allen et al. "
+         "(2025). Some kick-off times are assumed to be 15:00 at weekends and 19:45 in midweek. There is no running "
+         "data in this app, so it can't show whether a busy run changed physical output.", "Definitions and limits")
+
+elif page == "Game by game":
+    st.title("Game by game")
+    opts = list(G.index[::-1])
+    i = st.selectbox("Game", opts, format_func=lambda j: f"{G.loc[j, 'date']:%d %b %Y} · {G.loc[j, 'opponent']} "
+                     f"({G.loc[j, 'venue']}) · {G.loc[j, 'score']}")
+    r = G.loc[i]
+    f = schedule.flags(ALL).set_index("match_ref").loc[r["match_ref"]]
+    show = lambda v, s="": "Not recorded" if pd.isna(v) or v == "" else f"{v:.0f}{s}" if isinstance(v, float) else f"{v}{s}"
+    k = st.columns(4)
+    k[0].metric("Score", r["score"], f"{show(r['ht_score'])} at half-time", delta_color="off", delta_arrow="off")
+    k[1].metric("Shape", show(r["formation"]), f"v {show(r['opponent_formation'])}", delta_color="off", delta_arrow="off")
+    k[2].metric("Possession", show(r["possession_pct"], "%"))
+    k[3].metric("Days since last match", show(f["days_rest"]))
+    if isinstance(r["note"], str) and r["note"]:
+        st.info(r["note"])
+    H = G[G["ht_gf"].notna()]
+    st.subheader("Before and after half-time")
+    table(pd.DataFrame({"Goals": ["Scored", "Conceded"], "First half": [int(H["ht_gf"].sum()), int(H["ht_ga"].sum())],
+                        "Second half": [int((H["gf"] - H["ht_gf"]).sum()), int((H["ga"] - H["ht_ga"]).sum())]}))
+    st.caption(f"All {len(H)} games in the current filters.")
+    st.subheader("All games")
+    t = G.iloc[::-1]
+    table(pd.DataFrame({"Date": t["date"].dt.strftime("%d %b"), "Opponent": t["opponent"], "Venue": t["venue"].str.title(),
+                        "Score": t["score"], "Half-time": t["ht_score"], "Shape": t["formation"],
+                        "Opponent shape": t["opponent_formation"], "Possession %": t["possession_pct"]}))
+
+elif page == "Squad minutes":
+    st.title("Squad minutes")
+    st.caption(SETTINGS.get("minutes_note") or "Update these under Add a match, in Edit the tables.")
+    p = store.table("players.csv")[0]
+    for k_ in ("appearances", "starts", "minutes", "goals"):
+        p[k_] = pd.to_numeric(p[k_], errors="coerce").fillna(0)
+    avail = p["minutes"].sum() / 11
+    p["share"], p["subs"] = p["minutes"] / avail, p["appearances"] - p["starts"]
+    k = st.columns(3)
+    k[0].metric("Players used", len(p))
+    k[1].metric("Over 75% of minutes", int((p["share"] > .75).sum()))
+    top = p.sort_values("subs", ascending=False).iloc[0]
+    k[2].metric("Most sub appearances", int(top["subs"]), top["player"], delta_color="off", delta_arrow="off")
+    ch = alt.Chart(p).mark_bar(color=THREE, cornerRadius=3).encode(
+        y=alt.Y("player:N", sort="-x", title=None, axis=alt.Axis(labelLimit=200, labelColor=T("ink"))),
+        x=alt.X("share:Q", title="share of league minutes", axis=alt.Axis(format="%"), scale=alt.Scale(domain=[0, 1])),
+        tooltip=["player", "position", "minutes", "starts", alt.Tooltip("subs", title="sub appearances"), "goals"])
+    st.altair_chart(cfg(ch.properties(height=24 * len(p) + 50)), width="stretch")
+    note("Minutes show who has carried the load in games. They don't show training load, running or fitness, so don't "
+         "read tiredness from this chart.")
+
+elif page == "Availability":
+    st.title("Availability")
+    st.caption("Injury problems reported in public, by type. Players aren't named here.")
+    a = store.table("availability.csv")[0]
+    a["count"] = pd.to_numeric(a["count"], errors="coerce").fillna(0)
+    a["Status"] = a["confirmed"].map({"yes": "Reported", "no": "Suspected"})
+    ch = alt.Chart(a).mark_bar(cornerRadius=3).encode(
+        y=alt.Y("problem:N", sort="-x", title=None, axis=alt.Axis(labelColor=T("ink"))),
+        x=alt.X("sum(count):Q", title="problems reported", axis=alt.Axis(format="d", tickMinStep=1)),
+        color=alt.Color("season:N", title=None, scale=alt.Scale(range=[FOUR, THREE])),
+        tooltip=["season", "problem", "Status", "count"])
+    st.altair_chart(cfg(ch.properties(height=210)), width="stretch")
+    ham, tot = int(a.loc[a["problem"] == "Hamstring", "count"].sum()), int(a["count"].sum())
+    st.markdown(f"**{ham} of {tot} reported problems were hamstrings.** {int(a.loc[a['confirmed'] == 'no', 'count'].sum())} of the {tot} are suspected, not confirmed.")
+    note("- Clubs don't announce every injury, so this list is incomplete. Hamstrings may just be reported more often.\n"
+         "- There are no exposure hours here, so injury rates can't be worked out.\n"
+         "- A proper audit needs each problem's date, type, cause, days lost and recurrence, with training and match hours.",
+         "What this can't tell you")
+
+elif page == "Glossary":
+    st.title("Glossary")
+    st.markdown("""
+- **Back three:** any starting shape listed with three (or five) defenders, such as 3-4-3.
+- **Back four:** any starting shape listed with four defenders, such as 4-2-3-1.
+- **Possession:** your team's share of the ball, as a percentage.
+- **Points a game:** three for a win, one for a draw, divided by games played.
+- **Congested (96 hours):** a game that kicks off less than 96 hours after the last one.
+- **Congested (8 days):** the third game inside eight days, plus any game within three days of a congested one.
+- **How sure can we be?** The app shuffles the results between the two groups 20,000 times and counts how often chance
+  alone gives a gap as big as the real one. The rarer that is, the less likely it is to be luck. It says nothing about the cause.
+""")
+
+else:
+    st.title("Add a match")
+    raw = RAW
+    if st.session_state.pop("saved", None):
+        st.success("Saved. Your team will see it when they refresh.")
+    t1, t2, t4, t3 = st.tabs(["Type in a result", "Upload a file", "Shot locations", "Edit the tables"])
+
+    def keep(df, name="fixtures.csv", version=VERSION, what="Update match data"):
+        try:
+            store.save(name, df.replace("", None).reset_index(drop=True), version, what)
+        except store.Conflict:
+            st.error("Not saved: someone else saved a change first. Press Refresh, then add yours again.")
+            return
+        except store.StoreError as e:
+            st.error(str(e))
+            return
+        st.session_state["saved"] = True
+        st.rerun()
+
+    with t1:
+        todo = ALL[ALL["result"].isna()]
+        names = {f"{r.date:%a %d %b} · {r.opponent} ({r.venue})": r for r in todo.itertuples()}
+        which = st.selectbox("Match", list(names) + ["A match that isn't listed"], key="which")
+        r = names.get(which)
+        with st.form("add", border=False):
+            if r is None:
+                c = st.columns(4)
+                day, opp = c[0].date_input("Date"), c[1].text_input("Opponent")
+                ven = c[2].selectbox("Venue", ["home", "away"])
+                comp = c[3].selectbox("Competition", ["League One", "FA Cup", "EFL Cup", "EFL Trophy", "Friendly"])
+            c = st.columns(4)
+            gf, ga = c[0].number_input(f"{TEAM} goals", 0, 20), c[1].number_input("Opponent goals", 0, 20)
+            hf = c[2].number_input(f"{TEAM} at half-time", 0, 20, value=None)
+            ha = c[3].number_input("Opponent at half-time", 0, 20, value=None)
+            c = st.columns(4)
+            form = c[0].text_input(f"{TEAM} shape", placeholder="4-2-3-1")
+            oform = c[1].text_input("Opponent shape", placeholder="3-4-3")
+            pos = c[2].number_input("Possession %", 0, 100, value=None)
+            sh = c[3].number_input("Shots", 0, 60, value=None)
+            more = {}
+            if EXTRAS:
+                st.markdown("**Your own measures**")
+                c = st.columns(4)
+                for i, k in enumerate(EXTRAS):
+                    more[k] = c[i % 4].number_input(str(k).replace("_", " "), value=None, key=f"x_{k}")
+            go_ = st.form_submit_button("Add this match", type="primary", width="stretch")
+        if go_:
+            wrong = []
+            if r is None and not opp.strip():
+                wrong.append("Enter the opponent.")
+            for v, n in ((form, TEAM), (oform, "Opponent")):
+                if v.strip() and data.back_line(v) is None:
+                    wrong.append(f"{n} shape should look like 4-2-3-1.")
+            if (hf is None) != (ha is None):
+                wrong.append("Enter both half-time scores, or neither.")
+            if hf is not None and ha is not None and (hf > gf or ha > ga):
+                wrong.append("The half-time score can't be higher than the final score.")
+            if wrong:
+                st.error(" ".join(wrong))
+            else:
+                txt = lambda v: "" if v is None else f"{v:g}"
+                new = {"score": f"{gf}-{ga}", "ht_score": "" if hf is None else f"{hf}-{ha}", "formation": form.strip(),
+                       "opponent_formation": oform.strip(), "possession_pct": txt(pos), "shots": txt(sh)} | \
+                      {k: txt(v) for k, v in more.items()}
+                df = raw.copy()
+                if r is None:
+                    df = pd.concat([df, pd.DataFrame([new | {"date": f"{day:%Y-%m-%d}", "opponent": opp.strip(), "venue": ven,
+                                                             "competition": comp}])], ignore_index=True)
+                else:
+                    at = (pd.to_datetime(df["date"], errors="coerce") == r.date) & (df["opponent"] == r.opponent)
+                    for k, v in new.items():
+                        df.loc[at, k] = v
+                keep(df)
+    with t2:
+        st.markdown("Upload an Excel or CSV file with a `date` column (YYYY-MM-DD). It's matched to the fixtures by date.\n\n"
+                    "**Any extra column of numbers becomes a measure** in Compare. Try `xg`, `opp_xg` or `ppda` now, and "
+                    "`distance_km` or `sprints` when you have physical data.")
+        eg = raw.loc[raw["score"].notna(), ["date", "opponent"]].assign(xg="", opp_xg="", ppda="")
+        st.download_button("Download a template", eg.to_csv(index=False), "match_measures.csv", "text/csv")
+        up = st.file_uploader("Your file", type=["csv", "xlsx"])
+        if up is not None:
+            try:
+                u = pd.read_excel(up, dtype=str) if up.name.lower().endswith(".xlsx") else pd.read_csv(up, dtype=str)
+                u.columns = [str(c).strip() for c in u.columns]
+            except Exception:
+                u = None
+            if u is None or "date" not in u.columns:
+                st.error("That file couldn't be used. It needs a column called date.")
+            else:
+                u["date"] = pd.to_datetime(u["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                key = pd.to_datetime(raw["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                hit = u["date"].isin(set(key))
+                new = [c for c in u.columns if c not in ("date", "opponent", "match_ref")]
+                bad = u.loc[~hit, "date"].fillna("unreadable date").tolist()
+                if u["date"].dropna().duplicated().any():
+                    st.error("Some dates appear more than once. Keep one row per match.")
+                elif not hit.any() or not new:
+                    st.error("Nothing to add. Check that the dates match the fixtures and there's at least one extra column.")
+                else:
+                    st.markdown(f"**{int(hit.sum())} matches found.** Columns to add: {', '.join(new)}.")
+                    if bad:
+                        st.warning("These rows don't match a fixture and will be skipped: " + ", ".join(bad[:8]))
+                    st.dataframe(u[hit], hide_index=True, width="stretch")
+                    df, src = raw.copy(), u[hit].set_index("date")
+                    for c in new:
+                        got = key.map(src[c])
+                        df[c] = got.where(got.notna(), df[c] if c in df else None)
+                    err = data.problems(df)
+                    text_cols = [c for c in new if c not in data.COLUMNS and c not in data.extra_columns(df)]
+                    if text_cols:
+                        st.warning("These columns aren't all numbers, so they won't be compared: " + ", ".join(text_cols))
+                    if err:
+                        st.error("Fix these first:\n\n" + "\n".join(f"- {b}" for b in err[:8]))
+                    elif st.button("Add these columns", type="primary", width="stretch"):
+                        keep(df)
+    with t4:
+        st.markdown("Upload an Excel or CSV file with one row per shot.\n\n"
+                    "- `date`: YYYY-MM-DD\n- `team`: us or them\n"
+                    "- `x`: 0 to 100, from the shooting team's own goal line to the goal they're attacking\n"
+                    "- `y`: 0 to 100, from the shooting team's left to right\n- `xg` and `goal` (yes or no) are optional")
+        up2 = st.file_uploader("Shots file", type=["csv", "xlsx"], key="shots_up")
+        if up2 is not None:
+            try:
+                raw2 = pd.read_excel(up2, dtype=str) if up2.name.lower().endswith(".xlsx") else pd.read_csv(up2, dtype=str)
+            except Exception:
+                raw2 = None
+            if raw2 is None or raw2.empty:
+                st.error("That file couldn't be read, or it has no rows.")
+            else:
+                new2, bad2 = data.clean_shots(raw2)
+                if bad2:
+                    st.error("Fix these first:\n\n" + "\n".join(f"- {b}" for b in bad2))
+                else:
+                    st.markdown(f"**{len(new2)} shots from {new2['date'].nunique()} matches.** Any shots already saved for those dates are replaced.")
+                    if st.button("Save these shots", type="primary", width="stretch"):
+                        old2, v2 = store.table("shots.csv")
+                        keep(pd.concat([old2[~old2["date"].isin(new2["date"])], new2], ignore_index=True), "shots.csv", v2, "Update shots")
+    with t3:
+        what = st.selectbox("Table", ["Matches", "Squad minutes", "Availability", "Line-ups"], key="which_table")
+        name = {"Matches": "fixtures.csv", "Squad minutes": "players.csv", "Availability": "availability.csv",
+                "Line-ups": "lineups.csv"}[what]
+        base, ver = store.table(name)
+        if name == "lineups.csv":
+            st.caption("Eleven rows per line-up. Order runs from 1 for the goalkeeper, then back to front and left to right.")
+        if name == "availability.csv":
+            st.caption("Injury types only. Leave out player names and anything from club medical records.")
+        ed = st.data_editor(base.drop(columns=["match_ref"], errors="ignore").fillna(""), num_rows="dynamic", hide_index=True,
+                            width="stretch", key=f"ed_{name}_{ver}")
+        ed = ed.fillna("")
+        bad = data.problems(ed.assign(match_ref="")) if name == "fixtures.csv" else data.table_problems(name, ed)
+        if bad:
+            st.warning("Fix these first:\n\n" + "\n".join(f"- {b}" for b in bad[:8]))
+        if st.button("Save these changes", type="primary", disabled=bool(bad), width="stretch"):
+            keep(ed, name, ver, f"Update {what.lower()}")
+    st.divider()
+    buf = io.StringIO()
+    raw.to_csv(buf, index=False)
+    st.download_button("Download a backup of the match data", buf.getvalue(), "fixtures.csv", "text/csv")
+footer()

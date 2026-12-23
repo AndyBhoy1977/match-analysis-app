@@ -1,0 +1,40 @@
+# Match analysis
+
+A password-protected Streamlit app for comparing football matches: shape, possession, rest, results and pitch diagrams.
+
+This repository holds code only. Match data, team details and passwords live elsewhere and should never be added here.
+
+## Set it up
+
+You need two GitHub repositories: this one (public is fine) and a **private** one for the data.
+
+1. **Data repository.** Make a new private repository and add `fixtures.csv`, `players.csv`, `availability.csv`, `lineups.csv`,
+   `shots.csv` and `settings.yaml` at the top level.
+2. **Access token.** In GitHub, go to Settings > Developer settings > Fine-grained tokens. Give it access to the data repository
+   only, with **Contents: Read and write**.
+3. **Deploy.** On share.streamlit.io choose Create app, pick this repository and `streamlit_app.py`. Under Advanced settings,
+   paste these secrets with your own values:
+
+```toml
+APP_PASSWORD = "a long password you share with your team"
+DATA_REPO = "your-name/match-data"
+GITHUB_TOKEN = "github_pat_..."
+```
+
+Nothing loads until the password is right. If a setting is missing, the app stays locked.
+Anyone with write access to this repository can manage the deployed app, so keep that to people you trust.
+
+## Update the data
+
+Use **Add a match** in the app. You can type in a result, upload an Excel or CSV file, add shot locations or edit the tables.
+Changes save to the private repository straight away, and each save is kept in its history.
+If two people save at once, the second is asked to refresh rather than overwriting the first.
+
+## Run it on your computer
+
+```bash
+pip install -r requirements.txt
+APP_PASSWORD=test DATA_DIR=/path/to/data streamlit run streamlit_app.py
+```
+
+Run the tests with `pip install pytest` and `pytest`. They use made-up data.

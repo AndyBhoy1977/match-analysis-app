@@ -1,0 +1,7 @@
+[theme]
+base = "dark"
+primaryColor = "#F2A33A"
+
+[client]
+showErrorDetails = "none"
+toolbarMode = "minimal"

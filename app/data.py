@@ -1,0 +1,190 @@
+"""Loading and summarising the match data. No Streamlit here, so it can be tested on its own."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+COLUMNS = ["date", "kickoff", "venue", "opponent", "competition", "score", "ht_score", "formation",
+           "opponent_formation", "possession_pct", "shots", "match_ref", "note"]
+
+
+def _goals(s) -> tuple:
+    """'2-1' -> (2, 1), your team first. (None, None) when it isn't a score."""
+    try:
+        a, b = (int(x) for x in str(s).replace("–", "-").split("-"))
+        return a, b
+    except (ValueError, TypeError):
+        return None, None
+
+
+def back_line(formation) -> str | None:
+    """Back three or back four from the first number. Five at the back counts as a back three with wing-backs."""
+    f = str(formation or "").strip()
+    return {"3": "Back three", "5": "Back three", "4": "Back four"}.get(f[:1])
+
+
+def problems(raw: pd.DataFrame) -> list[str]:
+    """Plain-English list of anything in an edited or uploaded table that would break or skew the app."""
+    miss = [c for c in COLUMNS if c not in raw.columns]
+    if miss:
+        return ["Missing columns: " + ", ".join(miss)]
+    out = []
+    for i, r in raw.fillna("").astype(str).iterrows():
+        who = f"Row {i + 1} ({r['opponent'] or 'no opponent'})"
+        if pd.isna(pd.to_datetime(r["date"], errors="coerce")):
+            out.append(f"{who}: the date isn't readable. Use YYYY-MM-DD.")
+        for c in ("score", "ht_score"):
+            if r[c].strip() and _goals(r[c])[0] is None:
+                out.append(f"{who}: {c} should look like 2-1, your team first.")
+        p = pd.to_numeric(r["possession_pct"], errors="coerce")
+        if r["possession_pct"].strip() and not (0 <= p <= 100):
+            out.append(f"{who}: possession should be between 0 and 100.")
+        if r["formation"].strip() and back_line(r["formation"]) is None:
+            out.append(f"{who}: formation should look like 4-2-3-1.")
+    return out
+
+
+def prepare(raw: pd.DataFrame) -> pd.DataFrame:
+    f = raw.copy()
+    f["date"] = pd.to_datetime(f["date"], errors="coerce")
+    f = f[f["date"].notna()].sort_values("date").reset_index(drop=True)
+    for c in ("possession_pct", "shots"):
+        f[c] = pd.to_numeric(f[c], errors="coerce")
+    for src, a, b in (("score", "gf", "ga"), ("ht_score", "ht_gf", "ht_ga")):
+        g = f[src].map(_goals)
+        f[a], f[b] = pd.to_numeric(pd.Series([x[0] for x in g])), pd.to_numeric(pd.Series([x[1] for x in g]))
+    d = f["gf"] - f["ga"]
+    f["result"] = np.where(d.isna(), None, np.where(d > 0, "Won", np.where(d == 0, "Drawn", "Lost")))
+    f["points"] = f["result"].map({"Won": 3, "Drawn": 1, "Lost": 0})
+    f["back"] = f["formation"].map(back_line)
+    # set match_ref for played games as a key
+    f["match_ref"] = [f"{x:%Y-%m-%d}" if r else None for x, r in zip(f["date"], f["result"])]
+    f["ball"] = np.where(f["possession_pct"].isna(), None, np.where(f["possession_pct"] > 50, "Over 50%",
+                         np.where(f["possession_pct"] < 50, "Under 50%", "Exactly 50%")))
+    return f
+
+
+def summary(g: pd.DataFrame, by: str, order=None) -> pd.DataFrame:
+    """Played, won-drawn-lost, points and goals per game for each value of `by`."""
+    rows = []
+    keys = order or list(dict.fromkeys(g[by].dropna()))
+    for k in keys:
+        d = g[(g[by] == k) & g["result"].notna()]
+        if d.empty:
+            continue
+        c = d["result"].value_counts()
+        rows.append({"Group": k, "Games": len(d),
+                     "Won-drawn-lost": f"{c.get('Won', 0)}-{c.get('Drawn', 0)}-{c.get('Lost', 0)}",
+                     "Points a game": round(d["points"].mean(), 2), "Scored a game": round(d["gf"].mean(), 2),
+                     "Conceded a game": round(d["ga"].mean(), 2),
+                     "Possession %": round(d["possession_pct"].mean(), 0)})
+    return pd.DataFrame(rows)
+
+
+def shuffle_test(a, b, n: int = 20000, seed: int = 1) -> float | None:
+    """How often random relabelling of the games gives a gap in means at least this big."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    if len(a) < 3 or len(b) < 3:
+        return None
+    x, k = np.concatenate([a, b]), len(a)
+    gap = abs(a.mean() - b.mean())
+    r = np.random.default_rng(seed)
+    s = x[np.argsort(r.random((n, len(x))), axis=1)[:, :k]].sum(axis=1)
+    return float((np.abs(s / k - (x.sum() - s) / len(b)) >= gap - 1e-9).mean())
+
+
+def odds(p: float | None) -> str:
+    if p is None:
+        return "too few games to say"
+    if p < 0.001:
+        return "fewer than 1 time in 1,000"
+    if p > 0.4:
+        return f"about {p:.0%} of the time"
+    return f"about 1 time in {round(1 / p)}"
+
+
+# ---------------------------------------------------------------- measures: built in, plus any the user adds
+BUILT_IN = {"points": "Points", "gf": "Goals scored", "ga": "Goals conceded", "ht_gf": "First-half goals scored",
+            "ht_ga": "First-half goals conceded", "sh_gf": "Second-half goals scored",
+            "sh_ga": "Second-half goals conceded", "possession_pct": "Possession %", "shots": "Shots",
+            "days_rest": "Days since last match"}
+
+
+def extra_columns(raw: pd.DataFrame) -> list[str]:
+    """Columns the user has added that hold numbers, such as xg, ppda or distance_km."""
+    out = []
+    for c in raw.columns:
+        if c in COLUMNS or c in BUILT_IN or not str(c).strip() or str(c).startswith("Unnamed"):
+            continue
+        filled = raw[c].dropna().astype(str).str.strip()
+        filled = filled[filled != ""]
+        if len(filled) and pd.to_numeric(filled, errors="coerce").notna().all():
+            out.append(c)
+    return out
+
+
+def add_measures(f: pd.DataFrame, extras: list[str]) -> pd.DataFrame:
+    f = f.copy()
+    f["sh_gf"], f["sh_ga"] = f["gf"] - f["ht_gf"], f["ga"] - f["ht_ga"]
+    for c in extras:
+        f[c] = pd.to_numeric(f[c], errors="coerce")
+    return f
+
+
+def measures(g: pd.DataFrame, extras: list[str]) -> dict:
+    """Column -> label for every measure with at least one value in these games."""
+    lab = BUILT_IN | {c: str(c).replace("_", " ") for c in extras}
+    return {c: v for c, v in lab.items() if c in g and g[c].notna().any()}
+
+
+def table_problems(name: str, df: pd.DataFrame) -> list[str]:
+    """Checks for the squad minutes and availability tables."""
+    need = {"players.csv": (["player", "position", "appearances", "starts", "minutes", "goals"], ["appearances", "starts", "minutes", "goals"]),
+            "availability.csv": (["season", "problem", "confirmed", "count"], ["count"]),
+            "lineups.csv": (["lineup", "shape", "order", "player", "starts", "out_of", "left_club"], ["order", "starts", "out_of"])}[name]
+    miss = [c for c in need[0] if c not in df.columns]
+    if miss:
+        return ["Missing columns: " + ", ".join(miss)]
+    out = [f"The {c} column needs a whole number, 0 or more, in every row." for c in need[1]
+           if not df[c].fillna("").astype(str).str.fullmatch(r"\d+").all()]
+    if df[need[0][0]].fillna("").astype(str).str.strip().eq("").any():
+        out.append(f"Every row needs a {need[0][0]}.")
+    if name == "availability.csv" and not df["confirmed"].isin(["yes", "no"]).all():
+        out.append("The confirmed column should be yes or no.")
+    if name == "lineups.csv" and not out:
+        for k, d in df.groupby("lineup"):
+            if len(d) != 11 or d["shape"].nunique() != 1 or sorted(d["order"].astype(int)) != list(range(1, 12)):
+                out.append(f"{k} needs 11 players, one shape, and an order from 1 to 11.")
+    return out
+
+
+def clean_shots(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Check an uploaded shots file. Returns the tidy table and a list of problems."""
+    df = raw.rename(columns=lambda c: str(c).strip().lower())
+    miss = [c for c in ("date", "team", "x", "y") if c not in df]
+    if miss:
+        return df, ["Missing columns: " + ", ".join(miss)]
+    for c in ("xg", "goal"):
+        if c not in df:
+            df[c] = None
+    df = df[["date", "team", "x", "y", "xg", "goal"]].copy()
+    d = pd.to_datetime(df["date"], errors="coerce")
+    df["date"] = d.dt.strftime("%Y-%m-%d")
+    df["team"] = df["team"].astype(str).str.strip().str.lower()
+    out = []
+    if d.isna().any():
+        out.append("Some dates aren't readable. Use YYYY-MM-DD.")
+    if not df["team"].isin(["us", "them"]).all():
+        out.append("The team column should be us or them.")
+    for c, hi in (("x", 100), ("y", 100), ("xg", 1)):
+        v = pd.to_numeric(df[c], errors="coerce")
+        blank = df[c].isna() | df[c].astype(str).str.strip().eq("")
+        if not (v.between(0, hi) | (blank & (c == "xg"))).all():
+            out.append(f"{c} should be between 0 and {hi}.")
+        df[c] = v
+    g = df["goal"].fillna("").astype(str).str.strip().str.lower()
+    if not g.isin(["yes", "no", "1", "0", "1.0", "0.0", "true", "false", ""]).all():
+        out.append("The goal column should be yes or no.")
+    df["goal"] = g.isin(["yes", "1", "1.0", "true"]).map({True: "yes", False: "no"})
+    return df, out

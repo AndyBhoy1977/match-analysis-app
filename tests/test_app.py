@@ -1,0 +1,192 @@
+import base64
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [ROOT, os.path.dirname(os.path.abspath(__file__))]
+import pandas as pd
+import pytest
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+import make_sample
+from app import data, pitch, schedule, store
+
+APP = os.path.join(ROOT, "streamlit_app.py")
+PAGES = ["Start here", "Compare", "Pitch", "Formations", "Possession", "Fixture load", "Game by game", "Squad minutes",
+         "Availability", "Glossary", "Add a match"]
+
+
+@pytest.fixture(autouse=True)
+def folder(tmp_path, monkeypatch):
+    make_sample.write(tmp_path)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_PASSWORD", "correct horse")
+    st.cache_data.clear()
+    return tmp_path
+
+
+def page(name=None):
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.session_state["in"] = True
+    if name:
+        at.session_state["page"] = name
+    at.run()
+    assert not at.exception, at.exception
+    return at
+
+
+def press(at, label):
+    next(b for b in at.button if b.label == label).click().run()
+    assert not at.exception, at.exception
+
+
+def saved(folder):
+    return pd.read_csv(os.path.join(folder, "fixtures.csv"), dtype=str)
+
+
+def test_locked_until_the_password_is_right():
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    seen = lambda: " ".join(str(x.value) for x in list(at.title) + list(at.markdown) + list(at.caption))
+    assert "Example Town" not in seen() and not at.sidebar.radio and not at.metric
+    at.text_input[0].set_value("wrong")
+    press(at, "Open")
+    assert at.error and not at.metric
+    at.text_input[0].set_value("correct horse")
+    press(at, "Open")
+    assert at.metric
+
+
+@pytest.mark.parametrize("gone", ["APP_PASSWORD", "DATA_DIR"])
+def test_missing_settings_keep_it_locked(monkeypatch, gone):
+    monkeypatch.delenv(gone)
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    assert at.info and not at.metric and not at.text_input
+    assert not (gone == "APP_PASSWORD" and store.password_ok(""))
+
+
+@pytest.mark.parametrize("name", PAGES)
+def test_pages(name):
+    page(name)
+
+
+@pytest.mark.parametrize("name", ["Start here", "Compare", "Pitch", "Formations", "Possession", "Game by game"])
+@pytest.mark.parametrize("comps,venue", [(["Cup"], "All"), (["Cup"], "Home"), ([], "All"), (["League", "Cup"], "Away")])
+def test_filters(name, comps, venue):
+    at = page(name)
+    at.sidebar.multiselect(key="comps").set_value(comps)
+    at.sidebar.radio(key="venue").set_value(venue)
+    at.run()
+    assert not at.exception, at.exception
+
+
+def test_other_congestion_rule():
+    at = page("Fixture load")
+    at.radio(key="defn").set_value("8d").run()
+    assert not at.exception
+
+
+def test_congestion_rules():
+    f = pd.DataFrame({"date": pd.to_datetime(["2030-01-01", "2030-01-05", "2030-01-08", "2030-01-20"]), "kickoff": "15:00",
+                      "opponent": list("abcd")})
+    assert schedule.flags(f)["congested"].tolist() == [False, False, True, False]
+    assert schedule.flags(f, "8d")["congested"].tolist() == [False, False, True, False]
+    assert schedule.runs(schedule.flags(f, "8d"))["games"].tolist() == [3]
+
+
+def test_typed_result_is_saved(folder):
+    at = page("Add a match")
+    at.number_input[0].set_value(2)
+    at.number_input[1].set_value(1)
+    at.text_input[0].set_value("4-2-3-1")
+    press(at, "Add this match")
+    assert at.success and saved(folder)["score"].notna().sum() == 21
+    page()  # a new visitor sees it
+
+
+def test_half_time_check(folder):
+    at = page("Add a match")
+    at.number_input[2].set_value(3)
+    at.number_input[3].set_value(0)
+    press(at, "Add this match")
+    assert at.error and saved(folder)["score"].notna().sum() == 20
+
+
+@pytest.mark.parametrize("kind", ["csv", "xlsx"])
+def test_upload_becomes_a_measure(folder, kind, tmp_path):
+    d = saved(folder)["date"].tolist()
+    u = pd.DataFrame({"date": d[:3] + ["2001-01-01"], "ppda": [11.2, 14.5, 9.8, 1]})
+    f = tmp_path / f"up.{kind}"
+    u.to_csv(f, index=False) if kind == "csv" else u.to_excel(f, index=False)
+    at = page("Add a match")
+    at.file_uploader[0].upload(f"m.{kind}", f.read_bytes(), "application/octet-stream").run()
+    assert not at.exception and at.warning
+    press(at, "Add these columns")
+    at = page("Compare")
+    assert "ppda" in at.dataframe[0].value["Measure"].tolist()
+    at.selectbox(key="over").set_value("ppda").run()
+    assert not at.exception
+
+
+@pytest.mark.parametrize("table", ["Squad minutes", "Availability", "Line-ups"])
+def test_other_tables_open(table):
+    at = page("Add a match")
+    at.selectbox(key="which_table").set_value(table).run()
+    assert not at.exception and not at.warning
+
+
+def test_two_people_saving(folder):
+    df, version = store.table("fixtures.csv")
+    store.save("fixtures.csv", df.assign(note="first"), version, "")
+    with pytest.raises(store.Conflict):
+        store.save("fixtures.csv", df.assign(note="second"), version, "")
+    assert (saved(folder)["note"] == "first").all()
+
+
+def test_shapes():
+    for s in ("4-2-3-1", "3-4-3", "4-1-4-1", "3-4-2-1", "5-4-1", "3-1-4-2"):
+        p = pitch.spots(s)
+        assert len(p) == 11 and len(set(p)) == 11 and all(0 < x < 100 and 0 < y < 100 for x, y in p)
+    assert not pitch.spots("4-4-4") and not pitch.spots("") and not pitch.spots(None) and not pitch.spots("back four")
+
+
+def test_shots_upload_and_map(folder):
+    d = saved(folder)["date"].tolist()
+    f = f"date,team,x,y,xg,goal\n{d[1]},us,90,50,0.4,yes\n{d[1]},them,80,30,,no\n".encode()
+    at = page("Add a match")
+    at.file_uploader(key="shots_up").upload("s.csv", f, "text/csv").run()
+    press(at, "Save these shots")
+    assert len(pd.read_csv(os.path.join(folder, "shots.csv"))) == 2
+    at = page("Pitch")
+    assert not [i for i in at.info if "No shot" in i.value]
+    at.radio(key="who").set_value("them").run()
+    assert not at.exception
+    assert data.clean_shots(pd.DataFrame({"date": ["x"], "team": ["me"], "x": ["120"], "y": ["1"]}))[1]
+
+
+class Reply:
+    def __init__(self, code, body=None):
+        self.status_code, self.body = code, body
+
+    def json(self):
+        return self.body
+
+
+def test_github(monkeypatch):
+    monkeypatch.delenv("DATA_DIR")
+    monkeypatch.setenv("DATA_REPO", "me/data")
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    sent = {}
+    monkeypatch.setattr(store.requests, "get", lambda url, **k: Reply(200, {"content": base64.b64encode(b"a\n1\n").decode(), "sha": "v1"}))
+    df, v = store.table("fixtures.csv")
+    assert v == "v1"
+    monkeypatch.setattr(store.requests, "put", lambda url, **k: sent.update(k["json"], url=url) or Reply(200))
+    store.save("fixtures.csv", df, v, "m")
+    assert sent["sha"] == "v1" and base64.b64decode(sent["content"]) == b"a\n1\n" and "me/data" in sent["url"]
+    monkeypatch.setattr(store.requests, "put", lambda url, **k: Reply(409))
+    with pytest.raises(store.Conflict):
+        store.save("fixtures.csv", df, v, "m")
+    monkeypatch.setattr(store.requests, "get", lambda url, **k: Reply(401))
+    with pytest.raises(store.StoreError, match="token") as e:
+        store.table("fixtures.csv")
+    assert "tok " not in str(e.value) and "me/data" not in str(e.value)
