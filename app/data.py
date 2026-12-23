@@ -202,8 +202,9 @@ def table_problems(name: str, df: pd.DataFrame) -> list[str]:
         if not df["team"].isin(["us", "them"]).all():
             out.append("The team column should say us or them in every row.")
         on, off = (pd.to_numeric(df[c], errors="coerce") for c in ("on", "off"))
-        if not ((on >= 0) & (off >= on) & (off <= 130)).all():
-            out.append("On and off should be match minutes, with off after on.")
+        blank = df["off"].fillna("").astype(str).str.strip().eq("")
+        if not ((on >= 0) & (blank | ((off >= on) & (off <= 130)))).all():
+            out.append("On and off should be match minutes, with off after on. Leave off blank if it isn't known.")
         for c in ("across", "up"):
             t = df[c].fillna("").astype(str).str.strip()
             if not (t.eq("") | pd.to_numeric(t, errors="coerce").between(0, 100)).all():

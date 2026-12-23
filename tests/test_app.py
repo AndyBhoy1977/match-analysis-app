@@ -198,6 +198,7 @@ def test_player_match(folder):
     pm.to_csv(folder / "player_match.csv", index=False)
     st.cache_data.clear()
     assert not data.table_problems("player_match.csv", pd.read_csv(folder / "player_match.csv", dtype=str))
+    assert not data.table_problems("player_match.csv", pm.assign(off=""))
     assert len(data.table_problems("player_match.csv", pm.assign(team="x", up=300, on=95))) == 3
     at = page("Game by game")
     assert {"Players", "Match stats"} <= {h.value for h in at.subheader}

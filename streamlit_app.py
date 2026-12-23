@@ -210,6 +210,8 @@ elif page == "Compare":
             st.subheader("Against the season's range")
             pos = []
             for k, n in M.items():
+                if G[k].count() < 5:
+                    continue
                 lo, hi = G[k].min(), G[k].max()
                 for who, r in ((na, A), (nb, B)):
                     if pd.notna(r[k]) and hi > lo:
@@ -225,7 +227,8 @@ elif page == "Compare":
                     shape=alt.Shape("Game:N", title=None, scale=alt.Scale(domain=[na, nb], range=["triangle-up", "circle"])),
                     tooltip=["Game", "Measure", "Value", "Lowest", "Highest"])
                 st.altair_chart(cfg(ch.properties(height=34 * len(order) + 60)), width="stretch")
-                st.caption("Each marker shows where that game sits between the lowest and highest value. Higher isn't always better.")
+                st.caption("Each marker shows where that game sits between the lowest and highest value. Higher isn't always better. "
+                           "Measures with fewer than five games are left out.")
     with t2:
         SPLITS = {"Back line": "back", "Formation": "formation", "Opponent formation": "opponent_formation", "Venue": "venue",
                   "Days since last match": "rest", "Possession": "ball", "Field tilt": "territory", "Result": "result", "Competition": "competition"}
@@ -609,6 +612,10 @@ elif page == "Game by game":
                 if k_ not in data.PLAYER_COLUMNS + ["minutes", "distance_km"] and t[k_].notna().any():
                     out[data.nice(k_)] = t[k_]
             st.dataframe(out, hide_index=True, width="stretch", height=36 * len(out) + 40)
+        if P["off"].isna().any():
+            st.caption("Players with no minutes were substituted, but the time isn't recorded. They're left out of the finishing team.")
+        if P["across"].isna().any():
+            st.caption("Average positions aren't recorded for every player.")
         note("- An average position is one point for the whole time a player was on. It hides movement, side switches and "
              "changes in shape.\n- Minutes ignore added time, so metres a minute run slightly high, most of all for late "
              "substitutes.\n- Distance depends on role, score and possession. One game can't show anyone's fitness.",
