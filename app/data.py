@@ -7,6 +7,8 @@ import pandas as pd
 
 COLUMNS = ["date", "kickoff", "venue", "opponent", "competition", "score", "ht_score", "formation",
            "opponent_formation", "possession_pct", "shots", "match_ref", "note"]
+# Final-third passes for each team give field tilt. A field_tilt column can be used instead when only the share is known.
+TILT = ["final_third_passes", "opp_final_third_passes", "field_tilt"]
 
 
 def _goals(s) -> tuple:
@@ -42,6 +44,15 @@ def problems(raw: pd.DataFrame) -> list[str]:
             out.append(f"{who}: possession should be between 0 and 100.")
         if r["formation"].strip() and back_line(r["formation"]) is None:
             out.append(f"{who}: formation should look like 4-2-3-1.")
+        a, b, t = (r.get(c, "").strip() for c in TILT)
+        if bool(a) != bool(b):
+            out.append(f"{who}: field tilt needs final-third passes for both teams.")
+        elif a:
+            x, y = pd.to_numeric(a, errors="coerce"), pd.to_numeric(b, errors="coerce")
+            if not (x >= 0 and y >= 0 and x + y > 0):
+                out.append(f"{who}: final-third passes should be whole numbers, 0 or more, and not both 0.")
+        if t and not 0 <= pd.to_numeric(t, errors="coerce") <= 100:
+            out.append(f"{who}: field_tilt should be between 0 and 100.")
     return out
 
 
@@ -51,6 +62,12 @@ def prepare(raw: pd.DataFrame) -> pd.DataFrame:
     f = f[f["date"].notna()].sort_values("date").reset_index(drop=True)
     for c in ("possession_pct", "shots"):
         f[c] = pd.to_numeric(f[c], errors="coerce")
+    for c in TILT:
+        f[c] = pd.to_numeric(f[c], errors="coerce") if c in f else np.nan
+    both = f["final_third_passes"] + f["opp_final_third_passes"]
+    f["field_tilt"] = (100 * f["final_third_passes"] / both.where(both > 0)).fillna(f["field_tilt"])
+    f["territory"] = np.where(f["field_tilt"].isna(), None, np.where(f["field_tilt"] > 50, "Tilt over 50%",
+                              np.where(f["field_tilt"] < 50, "Tilt under 50%", "Exactly 50%")))
     for src, a, b in (("score", "gf", "ga"), ("ht_score", "ht_gf", "ht_ga")):
         g = f[src].map(_goals)
         f[a], f[b] = pd.to_numeric(pd.Series([x[0] for x in g])), pd.to_numeric(pd.Series([x[1] for x in g]))
@@ -107,8 +124,43 @@ def odds(p: float | None) -> str:
 # ---------------------------------------------------------------- measures: built in, plus any the user adds
 BUILT_IN = {"points": "Points", "gf": "Goals scored", "ga": "Goals conceded", "ht_gf": "First-half goals scored",
             "ht_ga": "First-half goals conceded", "sh_gf": "Second-half goals scored",
-            "sh_ga": "Second-half goals conceded", "possession_pct": "Possession %", "shots": "Shots",
-            "days_rest": "Days since last match"}
+            "sh_ga": "Second-half goals conceded", "possession_pct": "Possession %", "field_tilt": "Field tilt %",
+            "shots": "Shots", "final_third_passes": "Final-third passes",
+            "opp_final_third_passes": "Opponent final-third passes", "days_rest": "Days since last match"}
+
+
+NAMES = {"xg": "xG", "xa": "xA", "xgot": "xGOT", "ppda": "PPDA", "distance_km": "Distance (km)", "box_touches": "Touches in opposition box"}
+
+
+def nice(c) -> str:
+    """xg -> xG, opp_long_balls -> Opponent long balls."""
+    c = str(c).strip()
+    if c.startswith("opp_") and len(c) > 4:
+        w = nice(c[4:])
+        return "Opponent " + (w if w[:2] in ("xG", "xA", "PP") else w[0].lower() + w[1:])
+    w = c.replace("_", " ")
+    return NAMES.get(c.lower(), w[:1].upper() + w[1:])
+
+
+def pairs(raw_columns) -> list[tuple[str, str, str]]:
+    """(label, our column, opponent column) for every measure recorded for both teams."""
+    cols = list(raw_columns)
+    first = [c for c in ("xg", "shots", "shots_on_target") if c in cols]
+    return [(BUILT_IN.get(c, nice(c)), c, "opp_" + c) for c in dict.fromkeys(first + cols) if "opp_" + c in cols]
+
+
+PLAYER_COLUMNS = ["date", "team", "number", "player", "on", "off", "across", "up"]
+
+
+def players_in(pm: pd.DataFrame, date) -> pd.DataFrame:
+    """Every player row for one match, with numbers converted and minutes worked out."""
+    if any(c not in pm for c in PLAYER_COLUMNS):
+        return pd.DataFrame()
+    q = pm[pd.to_datetime(pm["date"], errors="coerce") == pd.Timestamp(date).normalize()].copy()
+    for c in q.columns.difference(["date", "team", "player"]):
+        q[c] = pd.to_numeric(q[c], errors="coerce")
+    q["minutes"] = q["off"] - q["on"]
+    return q
 
 
 def extra_columns(raw: pd.DataFrame) -> list[str]:
@@ -134,12 +186,29 @@ def add_measures(f: pd.DataFrame, extras: list[str]) -> pd.DataFrame:
 
 def measures(g: pd.DataFrame, extras: list[str]) -> dict:
     """Column -> label for every measure with at least one value in these games."""
-    lab = BUILT_IN | {c: str(c).replace("_", " ") for c in extras}
+    lab = BUILT_IN | {c: nice(c) for c in extras}
     return {c: v for c, v in lab.items() if c in g and g[c].notna().any()}
 
 
 def table_problems(name: str, df: pd.DataFrame) -> list[str]:
     """Checks for the squad minutes and availability tables."""
+    if name == "player_match.csv":
+        miss = [c for c in PLAYER_COLUMNS if c not in df.columns]
+        if miss:
+            return ["Missing columns: " + ", ".join(miss)]
+        out = []
+        if pd.to_datetime(df["date"], errors="coerce", format="%Y-%m-%d").isna().any():
+            out.append("Every date should look like 2026-08-15.")
+        if not df["team"].isin(["us", "them"]).all():
+            out.append("The team column should say us or them in every row.")
+        on, off = (pd.to_numeric(df[c], errors="coerce") for c in ("on", "off"))
+        if not ((on >= 0) & (off >= on) & (off <= 130)).all():
+            out.append("On and off should be match minutes, with off after on.")
+        for c in ("across", "up"):
+            t = df[c].fillna("").astype(str).str.strip()
+            if not (t.eq("") | pd.to_numeric(t, errors="coerce").between(0, 100)).all():
+                out.append(f"The {c} column should be between 0 and 100, or blank.")
+        return out
     need = {"players.csv": (["player", "position", "appearances", "starts", "minutes", "goals"], ["appearances", "starts", "minutes", "goals"]),
             "availability.csv": (["season", "problem", "confirmed", "count"], ["count"]),
             "lineups.csv": (["lineup", "shape", "order", "player", "starts", "out_of", "left_club"], ["order", "starts", "out_of"])}[name]

@@ -27,6 +27,9 @@ Anyone with write access to this repository can manage the deployed app, so keep
 ## Update the data
 
 Use **Add a match** in the app. You can type in a result, upload an Excel or CSV file, add shot locations or edit the tables.
+For field tilt, add `final_third_passes` and `opp_final_third_passes`, and the app works out the percentage.
+Any measure saved as `name` and `opp_name` shows under Match stats in Game by game. An optional `player_match.csv` adds average
+positions and player numbers (columns: `date, team, number, player, on, off, across, up`, then any numbers you like).
 Changes save to the private repository straight away, and each save is kept in its history.
 If two people save at once, the second is asked to refresh rather than overwriting the first.
 

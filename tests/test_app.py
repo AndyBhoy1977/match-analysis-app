@@ -123,7 +123,7 @@ def test_upload_becomes_a_measure(folder, kind, tmp_path):
     assert not at.exception and at.warning
     press(at, "Add these columns")
     at = page("Compare")
-    assert "ppda" in at.dataframe[0].value["Measure"].tolist()
+    assert "PPDA" in at.dataframe[0].value["Measure"].tolist()
     at.selectbox(key="over").set_value("ppda").run()
     assert not at.exception
 
@@ -141,6 +141,72 @@ def test_two_people_saving(folder):
     with pytest.raises(store.Conflict):
         store.save("fixtures.csv", df.assign(note="second"), version, "")
     assert (saved(folder)["note"] == "first").all()
+
+
+def test_field_tilt_maths_and_checks(folder):
+    f = saved(folder).head(4).assign(final_third_passes=["60", "", "0", "10"], opp_final_third_passes=["40", "", "0", ""],
+                                     field_tilt=["", "35", "", ""])
+    g = data.prepare(f)
+    assert g["field_tilt"].tolist()[:2] == [60, 35] and g["field_tilt"].isna().tolist()[2:] == [True, True]
+    assert len(data.problems(f)) == 2
+
+
+def test_field_tilt_absent_then_uploaded(folder, tmp_path):
+    at = page("Possession")
+    assert any("No field tilt" in i.value for i in at.info)
+    d = saved(folder)["date"].tolist()[:20]
+    u = pd.DataFrame({"date": d, "final_third_passes": range(40, 60), "opp_final_third_passes": [50] * 20, "xg": [None] * 20})
+    at = page("Add a match")
+    at.file_uploader[0].upload("t.csv", u.to_csv(index=False).encode(), "text/csv").run()
+    assert not at.warning
+    press(at, "Add these columns")
+    at = page("Possession")
+    assert not any("No field tilt" in i.value for i in at.info)
+    assert "Average field tilt" in [m.label for m in at.metric]
+    at = page("Compare")
+    assert "Field tilt %" in at.dataframe[0].value["Measure"].tolist()
+    at.selectbox(key="split").set_value("Field tilt").run()
+    assert not at.exception
+    page("Game by game")
+
+
+def test_field_tilt_typed(folder):
+    at = page("Add a match")
+    at.number_input(key="ftf").set_value(80)
+    press(at, "Add this match")
+    assert at.error
+    at.number_input(key="fta").set_value(20)
+    press(at, "Add this match")
+    assert at.success and data.prepare(saved(folder))["field_tilt"].dropna().tolist() == [80]
+
+
+def test_names_and_pairs():
+    assert [data.nice(c) for c in ("xg", "opp_xg", "opp_long_balls", "sprints")] == ["xG", "Opponent xG", "Opponent long balls", "Sprints"]
+    assert [p[1:] for p in data.pairs(["shots", "opp_shots", "xg", "opp_xg", "ppda"])] == [("xg", "opp_xg"), ("shots", "opp_shots")]
+
+
+def test_player_match(folder):
+    f = saved(folder)
+    last = f[f["score"].notna()].index[-1]
+    f.loc[last, ["shots", "opp_shots"]] = ["8", "12"]
+    f.to_csv(folder / "fixtures.csv", index=False)
+    assert "Players" not in [h.value for h in page("Game by game").subheader]
+    rows = [{"date": f.loc[last, "date"], "team": t, "number": i, "player": f"P{i}", "on": 0 if i < 12 else 60,
+             "off": 60 if i == 11 else 90, "across": 5 * i, "up": 6 * i, "distance_km": "" if i == 1 else 9}
+            for t in ("us", "them") for i in range(1, 13)]
+    pm = pd.DataFrame(rows)
+    pm.to_csv(folder / "player_match.csv", index=False)
+    st.cache_data.clear()
+    assert not data.table_problems("player_match.csv", pd.read_csv(folder / "player_match.csv", dtype=str))
+    assert len(data.table_problems("player_match.csv", pm.assign(team="x", up=300, on=95))) == 3
+    at = page("Game by game")
+    assert {"Players", "Match stats"} <= {h.value for h in at.subheader}
+    at.radio(key="pm_who").set_value("Finishing team").run()
+    at.radio(key="pm_team").set_value("them").run()
+    assert not at.exception
+    at = page("Add a match")
+    at.selectbox(key="which_table").set_value("Player match stats").run()
+    assert not at.exception
 
 
 def test_shapes():

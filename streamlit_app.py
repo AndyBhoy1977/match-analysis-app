@@ -199,14 +199,14 @@ elif page == "Compare":
             b = c[1].selectbox("Game B", opts, index=1, format_func=label, key="game_b")
             A, B = G.loc[a], G.loc[b]
             na, nb = f"A: {A['opponent']}", f"B: {B['opponent']}"
-            avg = G[list(M)].mean()
+            avg = G[list(M)].mean().where(G[list(M)].count() > 1)
             text = lambda v: "Not recorded" if v is None or pd.isna(v) or v == "" else str(v)
             rows = [{"Measure": n, na: text(A[k]), nb: text(B[k]), "Average": ""} for n, k in (
                 ("Result", "result"), ("Score", "score"), ("Venue", "venue"), ("Shape", "formation"),
                 ("Opponent shape", "opponent_formation"))]
-            rows += [{"Measure": n, na: fmt(A[k]), nb: fmt(B[k]), "Average": fmt(avg[k])} for k, n in M.items()]
+            rows += [{"Measure": n, na: fmt(A[k]), nb: fmt(B[k]), "Average": "" if pd.isna(avg[k]) else fmt(avg[k])} for k, n in M.items()]
             st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=36 * len(rows) + 40)
-            st.caption(f"Average = all {len(G)} games in the current filters.")
+            st.caption(f"Average = every game with that measure, out of {len(G)} in the current filters. Blank if only one game has it.")
             st.subheader("Against the season's range")
             pos = []
             for k, n in M.items():
@@ -228,7 +228,7 @@ elif page == "Compare":
                 st.caption("Each marker shows where that game sits between the lowest and highest value. Higher isn't always better.")
     with t2:
         SPLITS = {"Back line": "back", "Formation": "formation", "Opponent formation": "opponent_formation", "Venue": "venue",
-                  "Days since last match": "rest", "Possession": "ball", "Result": "result", "Competition": "competition"}
+                  "Days since last match": "rest", "Possession": "ball", "Field tilt": "territory", "Result": "result", "Competition": "competition"}
         ok = {n: k for n, k in SPLITS.items() if G[k].nunique() > 1}
         if not ok:
             st.info("These games can't be split into two groups. Change the filters in the sidebar.")
@@ -464,6 +464,47 @@ elif page == "Possession":
         note("Low possession doesn't cause wins. A team that is losing often gets more of the ball because the opponent "
              "sits deeper, so the score can drive possession as well as the other way round. Testing this properly "
              "needs possession while the score was level.")
+    st.subheader("Field tilt")
+    st.markdown(f"Field tilt is {TEAM}'s share of all final-third passes in a game. Possession shows who had the ball. "
+                "Field tilt shows who had it near the other team's goal.")
+    F = G[G["field_tilt"].notna()].copy()
+    if F.empty:
+        st.info("No field tilt yet. Add final-third passes for both teams under Add a match, and it's worked out for you.")
+    else:
+        k = st.columns(3)
+        k[0].metric("Average field tilt", f"{F['field_tilt'].mean():.1f}%")
+        k[1].metric("Average possession, same games", "Not recorded" if F["possession_pct"].isna().all() else f"{F['possession_pct'].mean():.0f}%")
+        k[2].metric("Games with field tilt", f"{len(F)} of {len(G)}")
+        if len(F) < 10:
+            st.caption("Too few games to read a pattern from yet.")
+        table(data.summary(F, "territory", ["Tilt under 50%", "Exactly 50%", "Tilt over 50%"]))
+        if {"Tilt under 50%", "Tilt over 50%"} <= set(F["territory"]):
+            certainty(F, "territory", "Tilt under 50%", "Tilt over 50%")
+        by = F[F["back"].notna()].groupby("back")["field_tilt"].agg(["mean", "size"])
+        if len(by) == 2:
+            st.markdown("**By starting shape:** " + ", ".join(
+                f"{b.lower()} {by.loc[b, 'mean']:.1f}% ({by.loc[b, 'size']} game{'' if by.loc[b, 'size'] == 1 else 's'})"
+                for b in ("Back four", "Back three")) + ".")
+        d = F[F["possession_pct"].notna()].copy()
+        if len(d):
+            d["game"], d["shape"] = d["opponent"] + " " + d["score"], d["back"].fillna("Not recorded")
+            lo = max(0, min(20, d[["possession_pct", "field_tilt"]].min().min() - 5))
+            hi = min(100, max(80, d[["possession_pct", "field_tilt"]].max().max() + 5))
+            ax = lambda f_, t_, C: C(f_, title=t_, scale=alt.Scale(domain=[lo, hi], zero=False), axis=alt.Axis(grid=False))
+            same = alt.Chart(pd.DataFrame({"a": [lo, hi]})).mark_line(color=T("muted"), strokeDash=[4, 4]).encode(
+                x=ax("a:Q", "possession (%)", alt.X), y=ax("a:Q", "field tilt (%)", alt.Y))
+            pts = alt.Chart(d).mark_circle(size=170, opacity=.95).encode(
+                x=ax("possession_pct:Q", "possession (%)", alt.X), y=ax("field_tilt:Q", "field tilt (%)", alt.Y),
+                color=alt.Color("shape:N", title=None, scale=alt.Scale(domain=["Back three", "Back four", "Not recorded"],
+                                                                       range=[THREE, FOUR, "#9AA0A6"])),
+                tooltip=[alt.Tooltip("game", title="Game"), alt.Tooltip("possession_pct", title="Possession %"),
+                         alt.Tooltip("field_tilt", title="Field tilt %", format=".1f"), "formation"])
+            st.altair_chart(cfg((same + pts).properties(height=380)), width="stretch")
+            st.caption(f"Above the dashed line, {TEAM} had more of the final-third passing than their possession suggests. "
+                       "Below it, more of their possession was away from the opponent's goal.")
+        note("Field tilt shows territory, not chances. Teams that are losing often push forward, so a high tilt can follow "
+             "from the score. Use one data source for every game, because sources mark out the final third differently.",
+             "Field tilt limits")
 
 elif page == "Fixture load":
     st.title("Fixture load")
@@ -524,10 +565,54 @@ elif page == "Game by game":
     k = st.columns(4)
     k[0].metric("Score", r["score"], f"{show(r['ht_score'])} at half-time", delta_color="off", delta_arrow="off")
     k[1].metric("Shape", show(r["formation"]), f"v {show(r['opponent_formation'])}", delta_color="off", delta_arrow="off")
-    k[2].metric("Possession", show(r["possession_pct"], "%"))
+    k[2].metric("Possession", show(r["possession_pct"], "%"),
+                None if pd.isna(r["field_tilt"]) else f"{r['field_tilt']:.1f}% field tilt", delta_color="off", delta_arrow="off")
     k[3].metric("Days since last match", show(f["days_rest"]))
     if isinstance(r["note"], str) and r["note"]:
         st.info(r["note"])
+    both = [(n, a, b) for n, a, b in data.pairs(RAW.columns) if pd.notna(pd.to_numeric(r[a], errors="coerce"))
+            and pd.notna(pd.to_numeric(r[b], errors="coerce"))]
+    if both:
+        st.subheader("Match stats")
+        num = lambda v: f"{float(v):.2f}".rstrip("0").rstrip(".")
+        t = pd.DataFrame([{"Measure": n, TEAM: num(r[a]), r["opponent"]: num(r[b])} for n, a, b in both])
+        half = (len(t) + 1) // 2 if len(t) > 8 else len(t)
+        for col, part in zip(st.columns(2 if len(t) > 8 else 1), (t.iloc[:half], t.iloc[half:])):
+            with col:
+                table(part)
+    PM = data.players_in(store.optional("player_match.csv"), r["date"])
+    if len(PM):
+        st.subheader("Players")
+        c = st.columns(2)
+        side = c[0].radio("Team", ["us", "them"], horizontal=True, key="pm_team",
+                          format_func=lambda v: TEAM if v == "us" else r["opponent"])
+        who = c[1].radio("Show on the pitch", ["Starters", "Finishing team"], horizontal=True, key="pm_who")
+        P = PM[PM["team"] == side].copy()
+        on_pitch = P[P["on"] == 0] if who == "Starters" else P[P["off"] >= 90]
+        spot = on_pitch.dropna(subset=["across", "up", "number"])
+        a, b = st.columns([2, 3])
+        with a:
+            if len(spot):
+                pitch.positions([{"number": q["number"], "across": q["across"], "up": q["up"], "sub": q["on"] > 0}
+                                 for _, q in spot.iterrows()], "one" if side == "us" else "two",
+                                f"Average positions, {TEAM if side == 'us' else r['opponent']}, {who.lower()}")
+                st.caption("Average position for the match, attacking up the page. Outlined = came on as a substitute.")
+            else:
+                st.info("No average positions for this team.")
+        with b:
+            t = P.sort_values(["on", "up"])
+            out = pd.DataFrame({"No.": t["number"], "Player": t["player"], "Minutes": t["minutes"]})
+            if "distance_km" in t and t["distance_km"].notna().any():
+                out["Distance (km)"] = t["distance_km"]
+                out["Metres a minute"] = (t["distance_km"] * 1000 / t["minutes"].where(t["minutes"] > 0)).round()
+            for k_ in t.columns:
+                if k_ not in data.PLAYER_COLUMNS + ["minutes", "distance_km"] and t[k_].notna().any():
+                    out[data.nice(k_)] = t[k_]
+            st.dataframe(out, hide_index=True, width="stretch", height=36 * len(out) + 40)
+        note("- An average position is one point for the whole time a player was on. It hides movement, side switches and "
+             "changes in shape.\n- Minutes ignore added time, so metres a minute run slightly high, most of all for late "
+             "substitutes.\n- Distance depends on role, score and possession. One game can't show anyone's fitness.",
+             "How to read the player numbers")
     H = G[G["ht_gf"].notna()]
     st.subheader("Before and after half-time")
     table(pd.DataFrame({"Goals": ["Scored", "Conceded"], "First half": [int(H["ht_gf"].sum()), int(H["ht_ga"].sum())],
@@ -585,6 +670,8 @@ elif page == "Glossary":
 - **Back three:** any starting shape listed with three (or five) defenders, such as 3-4-3.
 - **Back four:** any starting shape listed with four defenders, such as 4-2-3-1.
 - **Possession:** your team's share of the ball, as a percentage.
+- **Field tilt:** your team's share of all final-third passes in a game, as a percentage. Over 50% means more of the
+  final-third passing was yours.
 - **Points a game:** three for a win, one for a draw, divided by games played.
 - **Congested (96 hours):** a game that kicks off less than 96 hours after the last one.
 - **Congested (8 days):** the third game inside eight days, plus any game within three days of a congested one.
@@ -631,12 +718,15 @@ else:
             oform = c[1].text_input("Opponent shape", placeholder="3-4-3")
             pos = c[2].number_input("Possession %", 0, 100, value=None)
             sh = c[3].number_input("Shots", 0, 60, value=None)
+            st.markdown("**Field tilt** (optional). Use the same data source for every game.")
+            c = st.columns(2)
+            ftf = c[0].number_input(f"{TEAM} final-third passes", 0, 2000, value=None, key="ftf")
+            fta = c[1].number_input("Opponent final-third passes", 0, 2000, value=None, key="fta")
             more = {}
             if EXTRAS:
-                st.markdown("**Your own measures**")
-                c = st.columns(4)
+                c = st.expander(f"Other match stats ({len(EXTRAS)}, all optional)").columns(4)
                 for i, k in enumerate(EXTRAS):
-                    more[k] = c[i % 4].number_input(str(k).replace("_", " "), value=None, key=f"x_{k}")
+                    more[k] = c[i % 4].number_input(data.nice(k), value=None, key=f"x_{k}")
             go_ = st.form_submit_button("Add this match", type="primary", width="stretch")
         if go_:
             wrong = []
@@ -649,12 +739,15 @@ else:
                 wrong.append("Enter both half-time scores, or neither.")
             if hf is not None and ha is not None and (hf > gf or ha > ga):
                 wrong.append("The half-time score can't be higher than the final score.")
+            if (ftf is None) != (fta is None) or (ftf == 0 and fta == 0):
+                wrong.append("Enter final-third passes for both teams, or leave both blank.")
             if wrong:
                 st.error(" ".join(wrong))
             else:
                 txt = lambda v: "" if v is None else f"{v:g}"
                 new = {"score": f"{gf}-{ga}", "ht_score": "" if hf is None else f"{hf}-{ha}", "formation": form.strip(),
-                       "opponent_formation": oform.strip(), "possession_pct": txt(pos), "shots": txt(sh)} | \
+                       "opponent_formation": oform.strip(), "possession_pct": txt(pos), "shots": txt(sh),
+                       "final_third_passes": txt(ftf), "opp_final_third_passes": txt(fta)} | \
                       {k: txt(v) for k, v in more.items()}
                 df = raw.copy()
                 if r is None:
@@ -668,8 +761,11 @@ else:
     with t2:
         st.markdown("Upload an Excel or CSV file with a `date` column (YYYY-MM-DD). It's matched to the fixtures by date.\n\n"
                     "**Any extra column of numbers becomes a measure** in Compare. Try `xg`, `opp_xg` or `ppda` now, and "
-                    "`distance_km` or `sprints` when you have physical data.")
-        eg = raw.loc[raw["score"].notna(), ["date", "opponent"]].assign(xg="", opp_xg="", ppda="")
+                    "`distance_km` or `sprints` when you have physical data.\n\n"
+                    "For **field tilt**, fill in `final_third_passes` and `opp_final_third_passes`. If you only have the "
+                    "percentage, add a `field_tilt` column instead. The template lists every game played so far.")
+        eg = raw.loc[raw["score"].notna(), ["date", "opponent"]].assign(
+            final_third_passes="", opp_final_third_passes="", xg="", opp_xg="", ppda="")
         st.download_button("Download a template", eg.to_csv(index=False), "match_measures.csv", "text/csv")
         up = st.file_uploader("Your file", type=["csv", "xlsx"])
         if up is not None:
@@ -700,7 +796,8 @@ else:
                         got = key.map(src[c])
                         df[c] = got.where(got.notna(), df[c] if c in df else None)
                     err = data.problems(df)
-                    text_cols = [c for c in new if c not in data.COLUMNS and c not in data.extra_columns(df)]
+                    text_cols = [c for c in new if c not in data.COLUMNS + data.TILT and c not in data.extra_columns(df)
+                                 and df[c].notna().any()]
                     if text_cols:
                         st.warning("These columns aren't all numbers, so they won't be compared: " + ", ".join(text_cols))
                     if err:
@@ -730,12 +827,17 @@ else:
                         old2, v2 = store.table("shots.csv")
                         keep(pd.concat([old2[~old2["date"].isin(new2["date"])], new2], ignore_index=True), "shots.csv", v2, "Update shots")
     with t3:
-        what = st.selectbox("Table", ["Matches", "Squad minutes", "Availability", "Line-ups"], key="which_table")
+        what = st.selectbox("Table", ["Matches", "Squad minutes", "Availability", "Line-ups"]
+                            + (["Player match stats"] if len(store.optional("player_match.csv")) else []), key="which_table")
         name = {"Matches": "fixtures.csv", "Squad minutes": "players.csv", "Availability": "availability.csv",
-                "Line-ups": "lineups.csv"}[what]
+                "Line-ups": "lineups.csv", "Player match stats": "player_match.csv"}[what]
         base, ver = store.table(name)
+        if name == "fixtures.csv":
+            base = base.assign(**{c_: None for c_ in data.TILT[:2] if c_ not in base})
         if name == "lineups.csv":
             st.caption("Eleven rows per line-up. Order runs from 1 for the goalkeeper, then back to front and left to right.")
+        if name == "player_match.csv":
+            st.caption("Team is us or them. Across runs 0 to 100 from left to right, and up from 0 at the team's own goal to 100.")
         if name == "availability.csv":
             st.caption("Injury types only. Leave out player names and anything from club medical records.")
         ed = st.data_editor(base.drop(columns=["match_ref"], errors="ignore").fillna(""), num_rows="dynamic", hide_index=True,

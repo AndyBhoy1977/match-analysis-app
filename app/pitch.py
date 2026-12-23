@@ -123,3 +123,14 @@ def shots(rows, alt="Shot map"):
         body += (f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{size:.2f}" fill="{T("one") if r["goal"] else "none"}" '
                  f'stroke="{T("one") if r["goal"] else T("two")}" stroke-width=".5" opacity=".9"/>')
     _show(body, alt, half=True, width=640)
+
+
+def positions(rows, colour_key="one", alt="Average positions"):
+    """rows: number, across (0-100, left to right), up (0-100, own goal to the other goal), sub. Attacking up."""
+    c, body = T(colour_key), ""
+    for r in sorted(rows, key=lambda r: not r["sub"]):
+        x, y = r["across"] / 100 * W, L - r["up"] / 100 * L
+        body += (f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.9" fill="{T("panel") if r["sub"] else c}" stroke="{c if r["sub"] else T("panel")}" '
+                 f'stroke-width=".5"/><text x="{x:.1f}" y="{y + 1:.1f}" font-size="2.8" font-weight="700" text-anchor="middle" '
+                 f'fill="{c if r["sub"] else T("bg")}">{int(r["number"])}</text>')
+    _show(body, alt)

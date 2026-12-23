@@ -23,6 +23,10 @@ class StoreError(Exception):
     """A message that is safe to show on the page."""
 
 
+class Missing(StoreError):
+    pass
+
+
 class Conflict(StoreError):
     pass
 
@@ -53,8 +57,11 @@ def _headers():
 def _get(name: str) -> tuple[str, str]:
     """(text, version) of one file."""
     if secret("DATA_DIR"):
-        with open(os.path.join(secret("DATA_DIR"), name), encoding="utf-8", newline="") as f:
-            t = f.read()
+        try:
+            with open(os.path.join(secret("DATA_DIR"), name), encoding="utf-8", newline="") as f:
+                t = f.read()
+        except FileNotFoundError:
+            raise Missing(f"{name} wasn't found.") from None
         return t, hashlib.sha1(t.encode()).hexdigest()
     try:
         r = requests.get(API.format(repo=secret("DATA_REPO"), path=name), headers=_headers(), timeout=20)
@@ -63,7 +70,7 @@ def _get(name: str) -> tuple[str, str]:
     if r.status_code in (401, 403):
         raise StoreError("The app isn't allowed to read the data. The access token may have expired.")
     if r.status_code == 404:
-        raise StoreError(f"{name} wasn't found. Check the DATA_REPO setting and the token's access.")
+        raise Missing(f"{name} wasn't found. Check the DATA_REPO setting and the token's access.")
     if r.status_code != 200:
         raise StoreError("The data couldn't be loaded. Try again in a minute.")
     j = r.json()
@@ -77,6 +84,14 @@ def text(name: str) -> tuple[str, str]:
 def table(name: str) -> tuple[pd.DataFrame, str]:
     t, v = _get(name)
     return pd.read_csv(io.StringIO(t), dtype=str), v
+
+
+def optional(name: str) -> pd.DataFrame:
+    """A table that may not exist yet. Empty if it doesn't."""
+    try:
+        return table(name)[0]
+    except Missing:
+        return pd.DataFrame()
 
 
 def refresh():
