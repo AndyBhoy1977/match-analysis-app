@@ -13,7 +13,7 @@ import make_sample
 from app import data, pitch, schedule, store
 
 APP = os.path.join(ROOT, "streamlit_app.py")
-PAGES = ["Start here", "Compare", "Pitch", "Formations", "Possession", "Fixture load", "Game by game", "Squad minutes",
+PAGES = ["Start here", "Comparison overview", "Compare", "Pitch", "Formations", "Possession", "Fixture load", "Game by game", "Squad minutes",
          "Availability", "Glossary", "Add a match"]
 
 
@@ -208,6 +208,37 @@ def test_player_match(folder):
     at = page("Add a match")
     at.selectbox(key="which_table").set_value("Player match stats").run()
     assert not at.exception
+
+
+def test_overview_notes(folder):
+    f = saved(folder)
+    done = f[f["score"].notna()].index
+    f.loc[done[-2:], ["final_third_passes", "opp_final_third_passes"]] = ["60", "40"]
+    f.to_csv(folder / "fixtures.csv", index=False)
+    n = pd.DataFrame([{"date": "", "kind": "Finding", "title": "All", "note": "Together", "written": "2030-11-01"},
+                      {"date": f.loc[done[-1], "date"], "kind": "Caution", "title": "One", "note": "Single", "written": "2030-11-01"}])
+    n.to_csv(folder / "notes.csv", index=False)
+    assert not data.table_problems("notes.csv", n) and len(data.table_problems("notes.csv", n.assign(kind="x", note="", date="1/2"))) == 3
+    at = page("Comparison overview")
+    assert len(at.dataframe[0].value) == 2
+    assert sum("Together" in m.value or "Single" in m.value for m in at.markdown) == 2
+    press(at, "Save note")
+    assert at.error
+    at.text_input(key="note_title").set_value("New")
+    at.text_area(key="note_body").set_value("Line one\nline two")
+    press(at, "Save note")
+    assert at.success and pd.read_csv(folder / "notes.csv")["note"].tolist()[-1] == "Line one line two"
+    assert any("Single" in m.value for m in page("Game by game").markdown)
+    at = page("Add a match")
+    at.selectbox(key="which_table").set_value("Notes").run()
+    assert not at.exception
+
+
+def test_minutes_table():
+    pm = pd.DataFrame({"date": ["a", "b", "b"], "team": ["us", "us", "them"], "number": [1, 1, 1], "player": ["X", "X", "Y"],
+                       "on": [0, 60, 0], "off": [90, 90, 90], "across": 50, "up": 50})
+    assert data.minutes_table(pm).to_dict("records") == [{"Player": "X", "a": 90, "b": 30, "Total": 120}]
+    assert data.minutes_table(pd.DataFrame()).empty
 
 
 def test_shapes():

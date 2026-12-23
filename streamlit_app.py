@@ -68,6 +68,26 @@ def record(g):
     return f"{c.get('Won', 0)}-{c.get('Drawn', 0)}-{c.get('Lost', 0)}"
 
 
+def keep(df, name="fixtures.csv", version=VERSION, what="Update match data"):
+    try:
+        store.save(name, df.replace("", None).reset_index(drop=True), version, what)
+    except store.Conflict:
+        st.error("Not saved: someone else saved a change first. Press Refresh, then add yours again.")
+        return
+    except store.StoreError as e:
+        st.error(str(e))
+        return
+    st.session_state["saved"] = True
+    st.rerun()
+
+
+def show_notes(n: pd.DataFrame):
+    """Written notes, findings first. They are the team's own words, so no HTML is allowed through."""
+    for kind, mark in (("Finding", ""), ("Caution", "Be careful: "), ("Question", "Still open: ")):
+        for _, q in n[n["kind"] == kind].iterrows():
+            st.markdown(f"**{mark}{q['title']}**  \n{q['note']}")
+
+
 def footer():
     if SETTINGS.get("disclaimer"):
         st.divider()
@@ -82,7 +102,7 @@ ALL["days_rest"] = _f["days_rest"].to_numpy()
 ALL["rest"] = ALL["days_rest"].map(lambda d: None if pd.isna(d) else "4 days or fewer" if d <= 4 else "5 days or more")
 
 st.sidebar.title("Match analysis")
-PAGES = ["Start here", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Fixture load", "Game by game", "Squad minutes", "Availability",
+PAGES = ["Start here", "Comparison overview", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Fixture load", "Game by game", "Squad minutes", "Availability",
          "Glossary"]
 page = st.sidebar.radio("Page", PAGES, key="page")
 
@@ -168,7 +188,8 @@ if page == "Start here":
                             "Venue": u["venue"].str.title(), "Competition": u["competition"],
                             "Days since last match": u["days_rest"].astype("Int64")}))
     st.subheader("Where to go next")
-    tiles = [("Compare", "Put any two games, or two groups of games, side by side."),
+    tiles = [("Comparison overview", "The games side by side, with the team's written notes."),
+             ("Compare", "Put any two games, or two groups of games, side by side."),
              ("Pitch", "Starting shapes, regular line-ups and shots, drawn on a pitch."),
              ("Add a match", "Type in a result, or upload a file with your own measures."),
              ("Formations", "Back three against back four, with rest taken into account."),
@@ -182,6 +203,74 @@ if page == "Start here":
                         f"<b style='color:{T('ink')}'>{html.escape(t)}</b><br><span style='color:{T('muted')};"
                         f"font-size:14px'>{html.escape(body)}</span></div>", unsafe_allow_html=True)
             st.button(f"Open {t}", key=f"go_{i}", on_click=go, args=(t,), width="stretch")
+
+elif page == "Comparison overview":
+    st.title("Comparison overview")
+    if st.session_state.pop("saved", None):
+        st.success("Saved. Your team will see it when they refresh.")
+    st.caption("Every game with detailed stats, in all competitions. The tables update when you add a game. The notes "
+               "don't, so check them against the tables as games come in.")
+    D = G[G["field_tilt"].notna()].iloc[::-1]
+    NOTES = data.clean_notes(store.optional("notes.csv"))
+    st.subheader("Side by side")
+    if D.empty:
+        st.info("No detailed stats yet. Add final-third passes and your other measures under Add a match.")
+    else:
+        num = lambda k: pd.to_numeric(D[k], errors="coerce") if k in D else pd.Series(float("nan"), index=D.index)
+        t = pd.DataFrame({"Game": D["opponent"] + D["venue"].map({"home": " (h)", "away": " (a)"}).fillna(""),
+                          "Score": D["score"], "Date": D["date"].dt.strftime("%d %b"),
+                          "Back line": D["back"], "Possession %": num("possession_pct"), "Field tilt %": num("field_tilt"),
+                          "xG for": num("xg"), "xG against": num("opp_xg"),
+                          "xG per shot": num("xg") / num("shots").where(num("shots") > 0),
+                          "Shots": num("shots"), "Shots against": num("opp_shots"),
+                          "Distance (km)": num("distance_km"), "Sprints": num("sprints"),
+                          "Competition": D["competition"]})
+        t = t.dropna(axis=1, how="all")
+        two = {c: st.column_config.NumberColumn(format="%.2f") for c in ("xG for", "xG against", "xG per shot")}
+        one = {c: st.column_config.NumberColumn(format="%.1f") for c in ("Field tilt %", "Distance (km)")}
+        st.dataframe(t, hide_index=True, width="stretch", height=36 * len(t) + 40, column_config=two | one | {
+            "Game": st.column_config.TextColumn(pinned=True), "Possession %": st.column_config.NumberColumn(format="%.0f")})
+        st.caption(f"{len(D)} games so far. Blank means the source didn't give it. Swipe sideways for more columns.")
+    st.subheader("What the games say together")
+    whole = NOTES[NOTES["date"] == ""]
+    if whole.empty:
+        st.info("No notes yet.")
+    show_notes(whole)
+    PM = store.optional("player_match.csv")
+    mins = data.minutes_table(PM)
+    if len(mins):
+        st.subheader("Minutes across these games")
+        names = ALL.assign(d=ALL["date"].dt.strftime("%Y-%m-%d")).drop_duplicates("d").set_index("d")["opponent"]
+        cols_ = {c: f"{pd.Timestamp(c):%d %b} {names.get(c, '')}".strip() for c in mins.columns if c not in ("Player", "Total")}
+        st.dataframe(mins.rename(columns=cols_), hide_index=True, width="stretch", height=36 * min(len(mins), 12) + 40,
+                     column_config={"Player": st.column_config.TextColumn(pinned=True)})
+        st.caption("Only games with player data, so this isn't a player's whole workload. Minutes show who played, not who was tired.")
+    st.subheader("Game notes")
+    for i in G.index[::-1]:
+        q = NOTES[NOTES["date"] == f"{G.loc[i, 'date']:%Y-%m-%d}"]
+        if len(q):
+            with st.expander(f"{G.loc[i, 'opponent']} ({G.loc[i, 'venue']}) · {G.loc[i, 'score']} · {G.loc[i, 'date']:%d %b}", expanded=True):
+                show_notes(q)
+    if len(NOTES):
+        st.caption(f"Notes last written {pd.to_datetime(NOTES['written'], errors='coerce').max():%d %b %Y}.")
+        with st.expander("Add a note"):
+            with st.form("note", border=False, clear_on_submit=False):
+                about = {"All the games together": ""} | {
+                    f"{G.loc[i, 'opponent']} · {G.loc[i, 'date']:%d %b}": f"{G.loc[i, 'date']:%Y-%m-%d}" for i in G.index[::-1]}
+                a_ = st.selectbox("About", list(about), key="note_about")
+                k_ = st.selectbox("Type", data.NOTE_KINDS, key="note_kind")
+                h_ = st.text_input("Heading", key="note_title")
+                b_ = st.text_area("Note", key="note_body")
+                sent = st.form_submit_button("Save note", type="primary", width="stretch")
+            if sent:
+                if not h_.strip() or not b_.strip():
+                    st.error("Add a heading and a note.")
+                else:
+                    old, v = store.table("notes.csv")
+                    new = {"date": about[a_], "kind": k_, "title": h_.strip(), "note": " ".join(b_.split()),
+                           "written": f"{pd.Timestamp.now():%Y-%m-%d}"}
+                    keep(pd.concat([old, pd.DataFrame([new])], ignore_index=True), "notes.csv", v, "Add a note")
+        st.caption("To change or delete a note, go to Add a match, then Edit the tables, then Notes.")
 
 elif page == "Compare":
     st.title("Compare")
@@ -573,6 +662,11 @@ elif page == "Game by game":
     k[3].metric("Days since last match", show(f["days_rest"]))
     if isinstance(r["note"], str) and r["note"]:
         st.info(r["note"])
+    q = data.clean_notes(store.optional("notes.csv"))
+    q = q[q["date"] == f"{r['date']:%Y-%m-%d}"]
+    if len(q):
+        st.subheader("Notes")
+        show_notes(q)
     both = [(n, a, b) for n, a, b in data.pairs(RAW.columns) if pd.notna(pd.to_numeric(r[a], errors="coerce"))
             and pd.notna(pd.to_numeric(r[b], errors="coerce"))]
     if both:
@@ -692,18 +786,6 @@ else:
     if st.session_state.pop("saved", None):
         st.success("Saved. Your team will see it when they refresh.")
     t1, t2, t4, t3 = st.tabs(["Type in a result", "Upload a file", "Shot locations", "Edit the tables"])
-
-    def keep(df, name="fixtures.csv", version=VERSION, what="Update match data"):
-        try:
-            store.save(name, df.replace("", None).reset_index(drop=True), version, what)
-        except store.Conflict:
-            st.error("Not saved: someone else saved a change first. Press Refresh, then add yours again.")
-            return
-        except store.StoreError as e:
-            st.error(str(e))
-            return
-        st.session_state["saved"] = True
-        st.rerun()
 
     with t1:
         todo = ALL[ALL["result"].isna()]
@@ -835,9 +917,10 @@ else:
                         keep(pd.concat([old2[~old2["date"].isin(new2["date"])], new2], ignore_index=True), "shots.csv", v2, "Update shots")
     with t3:
         what = st.selectbox("Table", ["Matches", "Squad minutes", "Availability", "Line-ups"]
-                            + (["Player match stats"] if len(store.optional("player_match.csv")) else []), key="which_table")
+                            + (["Player match stats"] if len(store.optional("player_match.csv")) else [])
+                            + (["Notes"] if "note" in store.optional("notes.csv") else []), key="which_table")
         name = {"Matches": "fixtures.csv", "Squad minutes": "players.csv", "Availability": "availability.csv",
-                "Line-ups": "lineups.csv", "Player match stats": "player_match.csv"}[what]
+                "Line-ups": "lineups.csv", "Player match stats": "player_match.csv", "Notes": "notes.csv"}[what]
         base, ver = store.table(name)
         if name == "fixtures.csv":
             base = base.assign(**{c_: None for c_ in data.TILT[:2] if c_ not in base})
@@ -845,6 +928,8 @@ else:
             st.caption("Eleven rows per line-up. Order runs from 1 for the goalkeeper, then back to front and left to right.")
         if name == "player_match.csv":
             st.caption("Team is us or them. Across runs 0 to 100 from left to right, and up from 0 at the team's own goal to 100.")
+        if name == "notes.csv":
+            st.caption("Leave the date blank for a note about all the games. Type is Finding, Caution or Question.")
         if name == "availability.csv":
             st.caption("Injury types only. Leave out player names and anything from club medical records.")
         ed = st.data_editor(base.drop(columns=["match_ref"], errors="ignore").fillna(""), num_rows="dynamic", hide_index=True,

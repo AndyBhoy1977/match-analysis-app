@@ -190,6 +190,31 @@ def measures(g: pd.DataFrame, extras: list[str]) -> dict:
     return {c: v for c, v in lab.items() if c in g and g[c].notna().any()}
 
 
+NOTE_COLUMNS = ["date", "kind", "title", "note", "written"]
+NOTE_KINDS = ["Finding", "Caution", "Question"]
+
+
+def clean_notes(n: pd.DataFrame) -> pd.DataFrame:
+    """The team's notes with no gaps. Empty, with the right columns, if there aren't any."""
+    n = n.reindex(columns=NOTE_COLUMNS).fillna("").astype(str)
+    return n[n["note"].str.strip() != ""].reset_index(drop=True)
+
+
+def minutes_table(pm: pd.DataFrame) -> pd.DataFrame:
+    """Our players' minutes in each game with player data, one column a game, most minutes first."""
+    if any(c not in pm for c in PLAYER_COLUMNS):
+        return pd.DataFrame()
+    q = pm[pm["team"] == "us"].copy()
+    q["m"] = pd.to_numeric(q["off"], errors="coerce") - pd.to_numeric(q["on"], errors="coerce")
+    if q["m"].notna().sum() == 0:
+        return pd.DataFrame()
+    w = q.pivot_table(index="player", columns="date", values="m", aggfunc="sum", fill_value=0).astype(int)
+    w["Total"] = w.sum(axis=1)
+    w = w.sort_values("Total", ascending=False, kind="stable").reset_index().rename(columns={"player": "Player"})
+    w.columns.name = None
+    return w
+
+
 def table_problems(name: str, df: pd.DataFrame) -> list[str]:
     """Checks for the squad minutes and availability tables."""
     if name == "player_match.csv":
@@ -209,6 +234,19 @@ def table_problems(name: str, df: pd.DataFrame) -> list[str]:
             t = df[c].fillna("").astype(str).str.strip()
             if not (t.eq("") | pd.to_numeric(t, errors="coerce").between(0, 100)).all():
                 out.append(f"The {c} column should be between 0 and 100, or blank.")
+        return out
+    if name == "notes.csv":
+        miss = [c for c in NOTE_COLUMNS if c not in df.columns]
+        if miss:
+            return ["Missing columns: " + ", ".join(miss)]
+        t, out = df.fillna("").astype(str), []
+        if not t["kind"].isin(NOTE_KINDS).all():
+            out.append("Kind should be Finding, Caution or Question in every row.")
+        if (t["title"].str.strip().eq("") | t["note"].str.strip().eq("")).any():
+            out.append("Every row needs a title and a note.")
+        for c in ("date", "written"):
+            if not (t[c].eq("") | pd.to_datetime(t[c], errors="coerce", format="%Y-%m-%d").notna()).all():
+                out.append(f"The {c} column should look like 2026-08-15, or be blank.")
         return out
     need = {"players.csv": (["player", "position", "appearances", "starts", "minutes", "goals"], ["appearances", "starts", "minutes", "goals"]),
             "availability.csv": (["season", "problem", "confirmed", "count"], ["count"]),
