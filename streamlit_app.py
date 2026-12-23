@@ -81,6 +81,18 @@ def keep(df, name="fixtures.csv", version=VERSION, what="Update match data"):
     st.rerun()
 
 
+def halves_table(m: pd.DataFrame, lead: list[str]):
+    """Half-by-half numbers with readable headings. lead = the columns that say which row it is."""
+    cols = [c for c in data.HALF_COLUMNS if c in m and m[c].notna().any()]
+    t = m[lead + cols].copy()
+    t["half"] = t["half"].map({1: "First", 2: "Second"})
+    t = t.rename(columns=data.HALF_COLUMNS | {"half": "Half", "game": "Game", "back": "Back line"})
+    f2 = {c: st.column_config.NumberColumn(format="%.2f") for c in ("xG for", "xG against")}
+    f1 = {c: st.column_config.NumberColumn(format="%.1f") for c in ("Field tilt %",)}
+    st.dataframe(t, hide_index=True, width="stretch", column_config=f2 | f1 | (
+        {"Game": st.column_config.TextColumn(pinned=True)} if "Game" in t else {}))
+
+
 def show_notes(n: pd.DataFrame):
     """Written notes, findings first. They are the team's own words, so no HTML is allowed through."""
     for kind, mark in (("Finding", ""), ("Caution", "Be careful: "), ("Question", "Still open: ")):
@@ -231,6 +243,18 @@ elif page == "Comparison overview":
         st.dataframe(t, hide_index=True, width="stretch", height=36 * len(t) + 40, column_config=two | one | {
             "Game": st.column_config.TextColumn(pinned=True), "Possession %": st.column_config.NumberColumn(format="%.0f")})
         st.caption(f"{len(D)} games so far. Blank means the source didn't give it. Swipe sideways for more columns.")
+    HV = data.clean_halves(store.optional("halves.csv"), G)
+    if len(HV):
+        st.subheader("First half against second half")
+        HV["game"] = HV["opponent"] + HV["venue"].map({"home": " (h)", "away": " (a)"}).fillna("")
+        halves_table(HV, ["game", "back", "half"])
+        by = data.halves_by_shape(HV)
+        n_ = by.groupby("back")["Games"].max()
+        if HV["date"].nunique() > 1:
+            st.markdown("**Averages by back line**")
+            halves_table(by.round(2), ["back", "half", "Games"])
+        st.caption(f"Half-by-half stats so far: {n_.get('Back three', 0)} back-three and {n_.get('Back four', 0)} back-four games. "
+                   "Goals change how both teams play, so check the score at half-time before reading a drop as a cause.")
     st.subheader("What the games say together")
     whole = NOTES[NOTES["date"] == ""]
     if whole.empty:
@@ -677,6 +701,10 @@ elif page == "Game by game":
         for col, part in zip(st.columns(2 if len(t) > 8 else 1), (t.iloc[:half], t.iloc[half:])):
             with col:
                 table(part)
+    hv = data.clean_halves(store.optional("halves.csv"), G.loc[[i]])
+    if len(hv):
+        st.subheader("First half and second half")
+        halves_table(hv, ["half"])
     PM = data.players_in(store.optional("player_match.csv"), r["date"])
     if len(PM):
         st.subheader("Players")
@@ -918,9 +946,11 @@ else:
     with t3:
         what = st.selectbox("Table", ["Matches", "Squad minutes", "Availability", "Line-ups"]
                             + (["Player match stats"] if len(store.optional("player_match.csv")) else [])
-                            + (["Notes"] if "note" in store.optional("notes.csv") else []), key="which_table")
+                            + (["Notes"] if "note" in store.optional("notes.csv") else [])
+                            + (["Half-by-half stats"] if len(store.optional("halves.csv")) else []), key="which_table")
         name = {"Matches": "fixtures.csv", "Squad minutes": "players.csv", "Availability": "availability.csv",
-                "Line-ups": "lineups.csv", "Player match stats": "player_match.csv", "Notes": "notes.csv"}[what]
+                "Line-ups": "lineups.csv", "Player match stats": "player_match.csv", "Notes": "notes.csv",
+                "Half-by-half stats": "halves.csv"}[what]
         base, ver = store.table(name)
         if name == "fixtures.csv":
             base = base.assign(**{c_: None for c_ in data.TILT[:2] if c_ not in base})

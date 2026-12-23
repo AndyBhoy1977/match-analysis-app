@@ -241,6 +241,26 @@ def test_minutes_table():
     assert data.minutes_table(pd.DataFrame()).empty
 
 
+def test_halves(folder):
+    f = saved(folder)
+    done = f[f["score"].notna()]
+    rows = [{"date": d, "half": h, "xg": .5 * h, "opp_xg": .2, "possession_pct": 50, "final_third_passes": 30, "opp_final_third_passes": 10}
+            for d in done["date"].tail(6) for h in (1, 2)]
+    h = pd.DataFrame(rows)
+    h.to_csv(folder / "halves.csv", index=False)
+    m = data.clean_halves(h, data.prepare(f))
+    g = data.prepare(f).set_index("date")
+    assert len(m) == 12 and (m["field_tilt"] == 75).all()
+    assert all(m[m["date"] == d]["opp_goals"].sum() == g.loc[d, "ga"] for d in m["date"].unique())
+    assert not data.table_problems("halves.csv", h)
+    assert len(data.table_problems("halves.csv", pd.concat([h, h]).assign(xg=-1))) == 2
+    assert "First half against second half" in [x.value for x in page("Comparison overview").subheader]
+    assert "First half and second half" in [x.value for x in page("Game by game").subheader]
+    at = page("Add a match")
+    at.selectbox(key="which_table").set_value("Half-by-half stats").run()
+    assert not at.exception
+
+
 def test_shapes():
     for s in ("4-2-3-1", "3-4-3", "4-1-4-1", "3-4-2-1", "5-4-1", "3-1-4-2"):
         p = pitch.spots(s)

@@ -200,6 +200,39 @@ def clean_notes(n: pd.DataFrame) -> pd.DataFrame:
     return n[n["note"].str.strip() != ""].reset_index(drop=True)
 
 
+def clean_halves(h: pd.DataFrame, g: pd.DataFrame) -> pd.DataFrame:
+    """One row per half: the saved half stats joined to each game's goals, shape and opponent, newest game first."""
+    if "date" not in h or "half" not in h:
+        return pd.DataFrame()
+    h = h.copy()
+    h["date"] = pd.to_datetime(h["date"], errors="coerce")
+    for c in h.columns.drop("date"):
+        h[c] = pd.to_numeric(h[c], errors="coerce")
+    h = h[h["half"].isin([1, 2])]
+    m = h.merge(g[["date", "opponent", "venue", "back", "gf", "ga", "ht_gf", "ht_ga"]], on="date", how="inner", suffixes=("", "_g"))
+    first = m["half"] == 1
+    m["goals"] = m["ht_gf"].where(first, m["gf"] - m["ht_gf"])
+    m["opp_goals"] = m["ht_ga"].where(first, m["ga"] - m["ht_ga"])
+    if {"final_third_passes", "opp_final_third_passes"} <= set(m):
+        t = m["final_third_passes"] + m["opp_final_third_passes"]
+        m["field_tilt"] = 100 * m["final_third_passes"] / t.where(t > 0)
+    return m.sort_values(["date", "half"], ascending=[False, True]).reset_index(drop=True)
+
+
+HALF_COLUMNS = {"goals": "Goals", "opp_goals": "Conceded", "possession_pct": "Possession %", "field_tilt": "Field tilt %",
+                "xg": "xG for", "opp_xg": "xG against", "shots": "Shots", "opp_shots": "Shots against",
+                "big_chances": "Big chances", "opp_big_chances": "Big chances against"}
+
+
+def halves_by_shape(m: pd.DataFrame) -> pd.DataFrame:
+    """Average of each measure by back line and half."""
+    cols = [c for c in HALF_COLUMNS if c in m and m[c].notna().any()]
+    w = m[m["back"].notna()].groupby(["back", "half"])
+    out = w[cols].mean()
+    out.insert(0, "Games", w.size())
+    return out.reset_index()
+
+
 def minutes_table(pm: pd.DataFrame) -> pd.DataFrame:
     """Our players' minutes in each game with player data, one column a game, most minutes first."""
     if any(c not in pm for c in PLAYER_COLUMNS):
@@ -234,6 +267,21 @@ def table_problems(name: str, df: pd.DataFrame) -> list[str]:
             t = df[c].fillna("").astype(str).str.strip()
             if not (t.eq("") | pd.to_numeric(t, errors="coerce").between(0, 100)).all():
                 out.append(f"The {c} column should be between 0 and 100, or blank.")
+        return out
+    if name == "halves.csv":
+        miss = [c for c in ("date", "half") if c not in df.columns]
+        if miss:
+            return ["Missing columns: " + ", ".join(miss)]
+        t, out = df.fillna("").astype(str), []
+        if pd.to_datetime(t["date"], errors="coerce", format="%Y-%m-%d").isna().any():
+            out.append("Every date should look like 2026-08-15.")
+        if not t["half"].isin(["1", "2"]).all():
+            out.append("Half should be 1 or 2 in every row.")
+        if t.duplicated(["date", "half"]).any():
+            out.append("Each half of a game should appear once.")
+        for c in t.columns.difference(["date", "half"]):
+            if not (t[c].str.strip().eq("") | (pd.to_numeric(t[c], errors="coerce") >= 0)).all():
+                out.append(f"The {c} column should hold numbers, 0 or more, or be blank.")
         return out
     if name == "notes.csv":
         miss = [c for c in NOTE_COLUMNS if c not in df.columns]
