@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -233,6 +235,18 @@ def halves_by_shape(m: pd.DataFrame) -> pd.DataFrame:
     return out.reset_index()
 
 
+def half_luck(g: pd.DataFrame, share: float = .55) -> list[dict]:
+    """For each back line: goals conceded by half, and how often luck alone would put at least that many after half-time
+    if each goal had the same chance, `share`, of coming in the second half."""
+    out = []
+    for b, q in g[g["ht_ga"].notna() & g["back"].notna()].groupby("back"):
+        total, first = int(q["ga"].sum()), int(q["ht_ga"].sum())
+        late = total - first
+        p = sum(math.comb(total, k) * share ** k * (1 - share) ** (total - k) for k in range(late, total + 1))
+        out.append({"back": b, "games": len(q), "first": first, "second": late, "p": p})
+    return out
+
+
 def minutes_table(pm: pd.DataFrame) -> pd.DataFrame:
     """Our players' minutes in each game with player data, one column a game, most minutes first."""
     if any(c not in pm for c in PLAYER_COLUMNS):
@@ -268,6 +282,13 @@ def table_problems(name: str, df: pd.DataFrame) -> list[str]:
             if not (t.eq("") | pd.to_numeric(t, errors="coerce").between(0, 100)).all():
                 out.append(f"The {c} column should be between 0 and 100, or blank.")
         return out
+    if name == "passes.csv":
+        from .passes import NEED, clean
+        miss = [c for c in NEED if c not in df.columns]
+        if miss:
+            return ["Missing columns: " + ", ".join(miss)]
+        bad = len(df) - len(clean(df))
+        return [f"{bad} rows have a missing or impossible value."] if bad else []
     if name == "halves.csv":
         miss = [c for c in ("date", "half") if c not in df.columns]
         if miss:

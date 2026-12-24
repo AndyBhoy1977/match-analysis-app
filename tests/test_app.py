@@ -4,16 +4,17 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.dirname(os.path.abspath(__file__))]
+import numpy as np
 import pandas as pd
 import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import make_sample
-from app import data, pitch, schedule, store
+from app import data, passes, pitch, schedule, store
 
 APP = os.path.join(ROOT, "streamlit_app.py")
-PAGES = ["Start here", "Comparison overview", "Compare", "Pitch", "Formations", "Possession", "Fixture load", "Game by game", "Squad minutes",
+PAGES = ["Start here", "Comparison overview", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Fixture load", "Game by game", "Squad minutes",
          "Availability", "Glossary", "Add a match"]
 
 
@@ -259,6 +260,36 @@ def test_halves(folder):
     at = page("Add a match")
     at.selectbox(key="which_table").set_value("Half-by-half stats").run()
     assert not at.exception
+
+
+def test_pass_directions(folder):
+    rng = np.random.default_rng(1)
+    d = saved(folder)
+    d = d[d["score"].notna()]["date"].tail(4).tolist()
+    n = 800
+    up, across = rng.uniform(5, 80, n), rng.uniform(5, 95, n)
+    p = pd.DataFrame({"date": rng.choice(d, n), "half": rng.integers(1, 3, n), "up": up, "across": across,
+                      "end_up": up + 10, "end_across": across - (across - 50) * .2})
+    got = passes.cells(passes.clean(p))
+    drawn = [q for q in got if q["forward"] is not None]
+    assert sum(q["n"] for q in got) == n and len(drawn) > 40
+    # every pass goes 10% up the pitch and 20% of the way in towards the middle, so the fit should find exactly that
+    assert all(abs(q["forward"] - 10.5) < .01 and abs(q["sideways"] + (q["across"] - 50) * .2 * .68) < .01 for q in drawn)
+    assert passes.cells(passes.clean(p.head(10))) == []
+    assert any("No pass data" in i.value for i in page("Pass direction").info)
+    assert not data.table_problems("passes.csv", p) and data.table_problems("passes.csv", p.assign(up=200))
+    p.to_csv(folder / "passes.csv", index=False)
+    st.cache_data.clear()
+    at = page("Pass direction")
+    assert at.dataframe
+    at.selectbox(key="flow_split").set_value("Back three and back four").run()
+    assert not at.exception
+
+
+def test_half_luck():
+    g = pd.DataFrame({"back": ["Back three"] * 2, "ga": [2, 1], "ht_ga": [0, 0]})
+    o = data.half_luck(g, .5)[0]
+    assert (o["first"], o["second"], round(o["p"], 3)) == (0, 3, .125)
 
 
 def test_shapes():

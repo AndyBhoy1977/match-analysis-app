@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 import yaml
 
-from app import data, look, pitch, schedule, store
+from app import data, look, passes, pitch, schedule, store
 from app.look import T
 
 st.set_page_config(page_title="Match analysis", page_icon="⚽", layout="wide")
@@ -114,11 +114,12 @@ ALL["days_rest"] = _f["days_rest"].to_numpy()
 ALL["rest"] = ALL["days_rest"].map(lambda d: None if pd.isna(d) else "4 days or fewer" if d <= 4 else "5 days or more")
 
 st.sidebar.title("Match analysis")
-PAGES = ["Start here", "Comparison overview", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Fixture load", "Game by game", "Squad minutes", "Availability",
+PAGES = ["Start here", "Comparison overview", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Fixture load", "Game by game",
+         "Squad minutes", "Availability",
          "Glossary"]
 page = st.sidebar.radio("Page", PAGES, key="page")
 
-GAME_PAGES = ("Start here", "Compare", "Pitch", "Pitch", "Formations", "Possession", "Game by game")
+GAME_PAGES = ("Start here", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Game by game")
 if page in GAME_PAGES:
     comps = list(dict.fromkeys(ALL.loc[ALL["result"].notna(), "competition"]))
     pick = st.sidebar.multiselect("Competitions", comps, default=["League One"] if "League One" in comps else comps,
@@ -255,6 +256,19 @@ elif page == "Comparison overview":
             halves_table(by.round(2), ["back", "half", "Games"])
         st.caption(f"Half-by-half stats so far: {n_.get('Back three', 0)} back-three and {n_.get('Back four', 0)} back-four games. "
                    "Goals change how both teams play, so check the score at half-time before reading a drop as a cause.")
+    league = G["competition"].mode().get(0)
+    odds = data.half_luck(G[G["competition"] == league])
+    if odds:
+        st.subheader("Could the second-half goals be luck?")
+        t = pd.DataFrame([{"Back line": o["back"], "Games": o["games"], "Conceded, first half": o["first"],
+                           "Conceded, second half": o["second"],
+                           "Luck alone": "less than 1 in 100" if o["p"] < .01 else f"about {100 * o['p']:.0f} in 100"} for o in odds])
+        st.dataframe(t, hide_index=True, width="stretch")
+        note(f"This uses every {league} game with a half-time score. **Luck alone** is how often at least that many of the goals "
+             "conceded would come after half-time if nothing special were happening. It assumes 55% of goals normally come in the "
+             "second half. That's an assumption, so check it against your league.\n\n"
+             "Treat a low number as a reason to look closer, not as proof. The pattern was spotted first and tested afterwards, goals in "
+             "the same game affect each other, and it doesn't say why it happens.", "How this works, and its limits")
     st.subheader("What the games say together")
     whole = NOTES[NOTES["date"] == ""]
     if whole.empty:
@@ -621,6 +635,46 @@ elif page == "Possession":
         note("Field tilt shows territory, not chances. Teams that are losing often push forward, so a high tilt can follow "
              "from the score. Use one data source for every game, because sources mark out the final third differently.",
              "Field tilt limits")
+
+elif page == "Pass direction":
+    st.title("Pass direction")
+    st.markdown("Shading shows where passes start. Arrows show which way they usually go from there. The team attacks up the page.")
+    P = passes.clean(store.optional("passes.csv"))
+    P = P.merge(G.assign(date=G["date"].dt.normalize())[["date", "back", "opponent"]], on="date", how="inner")
+    if P.empty:
+        st.info("No pass data yet. This page needs the start and end point of every pass, in a file called passes.csv in the data repo.")
+        note("One row for each of your team's passes, with these columns:\n\n"
+             "- `date`: the match date, such as 2026-08-15\n- `half`: 1 or 2\n"
+             "- `up`, `across`: where the pass started, from 0 to 100. Up runs from your own goal to the other goal. Across runs from the "
+             "left touchline to the right\n- `end_up`, `end_across`: where it ended, on the same scales", "What the file needs")
+    else:
+        c = st.columns(2)
+        split = c[0].selectbox("Compare", ["First half and second half", "Back three and back four"], key="flow_split")
+        if split.startswith("First"):
+            pick_ = c[1].selectbox("Games", ["All games"] + [b for b in ("Back three", "Back four") if (P["back"] == b).any()], key="flow_only")
+            P = P if pick_ == "All games" else P[P["back"] == pick_]
+            sides = [("First half", P[P["half"] == 1], "one"), ("Second half", P[P["half"] == 2], "one")]
+        else:
+            pick_ = c[1].selectbox("Half", ["Whole match", "First half", "Second half"], key="flow_only2")
+            P = P if pick_ == "Whole match" else P[P["half"] == (1 if pick_ == "First half" else 2)]
+            sides = [("Back three", P[P["back"] == "Back three"], "one"), ("Back four", P[P["back"] == "Back four"], "two")]
+        maps = [passes.cells(d) for _, d, _ in sides]
+        tops = [max((q["n"] / len(d) for q in m), default=0) for m, (_, d, _) in zip(maps, sides)]
+        for col, m, (name_, d, colour) in zip(st.columns(2), maps, sides):
+            with col:
+                st.subheader(name_)
+                if m:
+                    pitch.flow(m, max(tops) * len(d), colour, f"{name_}: usual pass direction from each area")
+                else:
+                    st.info(f"Needs at least {passes.FEWEST} passes. There are {len(d)}.")
+        t = pd.DataFrame({n_: passes.summary(d) for n_, d, _ in sides if len(d)})
+        if len(t.columns):
+            table(t.map(lambda v: f"{v:g}").rename_axis("Measure").reset_index())
+        note("- **Arrows are averages.** If half the passes go left and half go right, the arrow points straight on.\n"
+             "- **No arrow** means fewer than three passes started there.\n"
+             "- **Shading is each map's share of its own passes,** so the two sides compare fairly.\n"
+             "- **The score matters.** Teams that are behind usually play further forward.\n"
+             "- The idea comes from David Sumpter's *Soccermatics*. This is a simple version of it.")
 
 elif page == "Fixture load":
     st.title("Fixture load")

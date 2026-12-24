@@ -134,3 +134,25 @@ def positions(rows, colour_key="one", alt="Average positions"):
                  f'stroke-width=".5"/><text x="{x:.1f}" y="{y + 1:.1f}" font-size="2.8" font-weight="700" text-anchor="middle" '
                  f'fill="{c if r["sub"] else T("bg")}">{int(r["number"])}</text>')
     _show(body, alt)
+
+
+def flow(cells, most, colour_key="one", alt="Pass directions"):
+    """cells from passes.cells. Shading = how many passes started there (most = the darkest value). Arrows = usual direction."""
+    c, cw, ch, body, arrows = T(colour_key), W / 8, L / 12, "", ""
+    for q in cells:
+        x, y = q["across"] / 100 * W, L - q["up"] / 100 * L
+        body += (f'<rect x="{x - cw / 2:.1f}" y="{y - ch / 2:.1f}" width="{cw:.1f}" height="{ch:.1f}" fill="{c}" '
+                 f'opacity="{.08 + .5 * min(1, q["n"] / max(1, most)):.2f}"/>')
+        if q["forward"] is None:
+            continue
+        dx, dy = q["sideways"], -q["forward"]
+        size = (dx * dx + dy * dy) ** .5
+        if size < .5:
+            continue
+        k = min(8.5, 2 + .5 * size) / size
+        dx, dy = dx * k, dy * k
+        arrows += (f'<line x1="{x - dx / 2:.1f}" y1="{y - dy / 2:.1f}" x2="{x + dx / 2:.1f}" y2="{y + dy / 2:.1f}" '
+                   f'stroke="{T("ink")}" stroke-width=".6" marker-end="url(#a)"/>')
+    head = (f'<defs><marker id="a" viewBox="0 0 6 6" refX="5" refY="3" markerWidth="4.5" markerHeight="4.5" orient="auto">'
+            f'<path d="M0 0L6 3L0 6z" fill="{T("ink")}"/></marker></defs>')
+    _show(head + body + arrows, alt)
