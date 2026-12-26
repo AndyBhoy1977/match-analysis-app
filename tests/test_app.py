@@ -289,7 +289,7 @@ def test_pass_directions(folder):
 def test_half_luck():
     g = pd.DataFrame({"back": ["Back three"] * 2, "ga": [2, 1], "ht_ga": [0, 0]})
     o = data.half_luck(g, .5)[0]
-    assert (o["first"], o["second"], round(o["p"], 3)) == (0, 3, .125)
+    assert (o["first"], o["second"], round(o["p"], 3), o["extra"]) == (0, 3, .25, 1.5)
 
 
 def events(date, *rows):

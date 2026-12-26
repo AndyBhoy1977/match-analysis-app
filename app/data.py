@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import pandas as pd
 
@@ -235,15 +233,33 @@ def halves_by_shape(m: pd.DataFrame) -> pd.DataFrame:
     return out.reset_index()
 
 
+def _spread(x: np.ndarray, y: np.ndarray | None = None) -> tuple[float, float]:
+    """95% bootstrap range for the average of x, or for average x minus average y. Whole games are resampled."""
+    r = np.random.default_rng(7)
+    m = x[r.integers(0, len(x), (20000, len(x)))].mean(axis=1)
+    if y is not None:
+        m = m - y[r.integers(0, len(y), (20000, len(y)))].mean(axis=1)
+    return tuple(np.percentile(m, [2.5, 97.5]).round(1))
+
+
 def half_luck(g: pd.DataFrame, share: float = .55) -> list[dict]:
-    """For each back line: goals conceded by half, and how often luck alone would put at least that many after half-time
-    if each goal had the same chance, `share`, of coming in the second half."""
+    """For each back line: goals conceded by half, the extra conceded after half-time in a typical game with its 95% range, and how
+    often luck alone would give at least that much. Goals in one game affect each other, so games are the unit, not goals: each
+    game keeps its two halves, and the one with more goals conceded has the chance `share` of being the second."""
     out = []
     for b, q in g[g["ht_ga"].notna() & g["back"].notna()].groupby("back"):
-        total, first = int(q["ga"].sum()), int(q["ht_ga"].sum())
-        late = total - first
-        p = sum(math.comb(total, k) * share ** k * (1 - share) ** (total - k) for k in range(late, total + 1))
-        out.append({"back": b, "games": len(q), "first": first, "second": late, "p": p})
+        first = q["ht_ga"].to_numpy(int)
+        late = q["ga"].to_numpy(int) - first
+        gap = late - first
+        odds = {0: 1.0}
+        for d in np.abs(gap[gap != 0]):
+            new = {}
+            for k, v in odds.items():
+                new[k + d] = new.get(k + d, 0) + v * share
+                new[k - d] = new.get(k - d, 0) + v * (1 - share)
+            odds = new
+        out.append({"back": b, "games": len(q), "first": int(first.sum()), "second": int(late.sum()), "late": late,
+                    "extra": gap.mean(), "range": _spread(gap), "p": sum(v for k, v in odds.items() if k >= gap.sum())})
     return out
 
 

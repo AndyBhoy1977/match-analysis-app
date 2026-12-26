@@ -263,13 +263,21 @@ elif page == "Comparison overview":
         st.subheader("Could the second-half goals be luck?")
         t = pd.DataFrame([{"Back line": o["back"], "Games": o["games"], "Conceded, first half": o["first"],
                            "Conceded, second half": o["second"],
+                           "Extra after half-time, per game": f"{o['extra']:+.1f} ({o['range'][0]:+.1f} to {o['range'][1]:+.1f})",
                            "Luck alone": "less than 1 in 100" if o["p"] < .01 else f"about {100 * o['p']:.0f} in 100"} for o in odds])
         st.dataframe(t, hide_index=True, width="stretch")
-        note(f"This uses every {league} game with a half-time score. **Luck alone** is how often at least that many of the goals "
-             "conceded would come after half-time if nothing special were happening. It assumes 55% of goals normally come in the "
-             "second half. That's an assumption, so check it against your league.\n\n"
-             "Treat a low number as a reason to look closer, not as proof. The pattern was spotted first and tested afterwards, goals in "
-             "the same game affect each other, and it doesn't say why it happens.", "How this works, and its limits")
+        w_ = {o["back"]: o["late"] for o in odds}
+        if len(w_) == 2:
+            a_, b_ = w_["Back three"], w_["Back four"]
+            lo_, hi_ = data._spread(a_, b_)
+            st.markdown(f"After half-time, back-three games have {a_.mean() - b_.mean():+.1f} goals conceded a game compared with back-four "
+                        f"games (likely range {lo_:+.1f} to {hi_:+.1f}).")
+        note(f"This uses every {league} game with a half-time score. The brackets show the likely range (95%), found by resampling whole "
+             "games.\n\n**Luck alone** is how often a gap at least this big would turn up if nothing special were happening. It works "
+             "game by game, because goals in the same game affect each other. It assumes the half with more goals conceded is the "
+             "second one 55% of the time. That's an assumption, so check it against your league.\n\n"
+             "Treat a low number as a reason to look closer, not as proof. The pattern was spotted first and tested afterwards, and "
+             "it doesn't say why it happens. Opponents, venue and score aren't accounted for.", "How this works, and its limits")
     st.subheader("What the games say together")
     whole = NOTES[NOTES["date"] == ""]
     if whole.empty:
