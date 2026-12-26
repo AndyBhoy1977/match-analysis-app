@@ -35,6 +35,8 @@ An optional `halves.csv` (columns: `date, half`, then any of `possession_pct, xg
 opp_big_chances, final_third_passes, opp_final_third_passes`) adds first half against second half tables.
 An optional `passes.csv` (columns: `date, half, up, across, end_up, end_across`, positions 0 to 100, attacking up) fills the
 Pass direction page.
+`phases.csv` (columns: `date, half, score, team, phase, seconds, times`) holds the counts behind Phases of play. Start it with just
+the heading row; the page fills it from an uploaded event file, which is never saved.
 Changes save to the private repository straight away, and each save is kept in its history.
 If two people save at once, the second is asked to refresh rather than overwriting the first.
 

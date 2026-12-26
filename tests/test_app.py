@@ -11,10 +11,10 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import make_sample
-from app import data, passes, pitch, schedule, store
+from app import data, passes, phases, pitch, schedule, store
 
 APP = os.path.join(ROOT, "streamlit_app.py")
-PAGES = ["Start here", "Comparison overview", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Fixture load", "Game by game", "Squad minutes",
+PAGES = ["Start here", "Comparison overview", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Fixture load", "Game by game", "Squad minutes",
          "Availability", "Glossary", "Add a match"]
 
 
@@ -290,6 +290,55 @@ def test_half_luck():
     g = pd.DataFrame({"back": ["Back three"] * 2, "ga": [2, 1], "ht_ga": [0, 0]})
     o = data.half_luck(g, .5)[0]
     assert (o["first"], o["second"], round(o["p"], 3)) == (0, 3, .125)
+
+
+def events(date, *rows):
+    return pd.DataFrame([(date, *r) for r in rows], columns=phases.NEED)
+
+
+def test_phase_rules():
+    e = events("2030-01-01",
+               (1, 0, "us", 50, "restart"), (1, 4, "us", 40, "pass"),
+               (1, 6, "them", 20, "control"), (1, 8, "them", 30, "pass"), (1, 11, "them", 72, "control"), (1, 12, "them", 80, "pass"),
+               (1, 13, "them", 85, "shot"), (1, 13.5, "them", 100, "goal"),
+               (1, 60, "us", 50, "restart"), (1, 80, "us", 50, "out"),
+               (2, 0, "them", 50, "restart"), (2, 10, "them", 40, "out"))
+    assert not phases.problems(e)
+    c = phases.count(e)
+    got = {(r.half, r.score, r.team, r.phase): (r.seconds, r.times) for r in c.itertuples()}
+    assert got[1, "Level", "them", "Fast attack"][1] == 1 and got[1, "Level", "them", "Transition"][1] == 1
+    assert {k[1] for k in got if k[0] == 2} == {"Behind"}
+    assert sum(v[0] for k, v in got.items() if k[1] == "Behind" and k[0] == 1) == 20
+    r = phases.compare(c, ["half"]).set_index("half")
+    assert r.loc[1, "Fast defences"] == 1 and r.loc[2, "Fast defences"] == 0
+    # a long clearance nobody controls isn't a fast attack, and neither is a slow move of the same length
+    slow = events("2030-01-01", (1, 0, "them", 20, "restart"), (1, 6, "them", 45, "pass"), (1, 12, "them", 72, "control"), (1, 14, "them", 80, "pass"))
+    clear = events("2030-01-01", (1, 0, "them", 20, "restart"), (1, 5, "them", 90, "out"))
+    assert phases.count(slow)["times"].sum() == phases.count(clear)["times"].sum() == 0
+    assert len(phases.problems(e.assign(half=3, up=200, second=9999, team="x", kind="y"))) == 5
+
+
+def test_phase_page_uploads_counts_only(folder):
+    d = saved(folder)
+    d = d[d["score"].notna()]["date"].iloc[-1]
+    pd.DataFrame(columns=phases.SAVED).to_csv(folder / "phases.csv", index=False)
+    assert any("No event data" in i.value for i in page("Phases of play").info)
+    e = events(d, (1, 0, "us", 50, "restart"), (1, 6, "them", 20, "control"), (1, 11, "them", 72, "control"), (1, 12, "them", 80, "pass"),
+               (1, 20, "them", 90, "out"), (2, 0, "them", 50, "restart"), (2, 30, "them", 40, "out"))
+    at = page("Phases of play")
+    at.file_uploader[0].upload("e.csv", e.assign(date="1999-01-01").to_csv(index=False).encode(), "text/csv").run()
+    press(at, "Count the phases")
+    assert "No fixture" in at.error[0].value
+    at.file_uploader[0].upload("e.csv", e.to_csv(index=False).encode(), "text/csv").run()
+    press(at, "Count the phases")
+    assert at.warning and at.dataframe[0].value["Fast defences"].sum() == 1
+    press(at, "Save the counts")
+    assert at.success and not at.warning
+    kept = pd.read_csv(folder / "phases.csv")
+    assert kept.columns.tolist() == phases.SAVED and kept["seconds"].sum() > 0
+    at = page("Phases of play")
+    at.radio(key="phase_score").set_value("Behind").run()
+    assert not at.exception
 
 
 def test_shapes():

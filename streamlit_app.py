@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 import yaml
 
-from app import data, look, passes, pitch, schedule, store
+from app import data, look, passes, phases, pitch, schedule, store
 from app.look import T
 
 st.set_page_config(page_title="Match analysis", page_icon="⚽", layout="wide")
@@ -114,12 +114,13 @@ ALL["days_rest"] = _f["days_rest"].to_numpy()
 ALL["rest"] = ALL["days_rest"].map(lambda d: None if pd.isna(d) else "4 days or fewer" if d <= 4 else "5 days or more")
 
 st.sidebar.title("Match analysis")
-PAGES = ["Start here", "Comparison overview", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Fixture load", "Game by game",
+PAGES = ["Start here", "Comparison overview", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play",
+         "Fixture load", "Game by game",
          "Squad minutes", "Availability",
          "Glossary"]
 page = st.sidebar.radio("Page", PAGES, key="page")
 
-GAME_PAGES = ("Start here", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Game by game")
+GAME_PAGES = ("Start here", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Game by game")
 if page in GAME_PAGES:
     comps = list(dict.fromkeys(ALL.loc[ALL["result"].notna(), "competition"]))
     pick = st.sidebar.multiselect("Competitions", comps, default=["League One"] if "League One" in comps else comps,
@@ -675,6 +676,96 @@ elif page == "Pass direction":
              "- **Shading is each map's share of its own passes,** so the two sides compare fairly.\n"
              "- **The score matters.** Teams that are behind usually play further forward.\n"
              "- The idea comes from David Sumpter's *Soccermatics*. This is a simple version of it.")
+
+elif page == "Phases of play":
+    st.title("Phases of play")
+    st.markdown("How often the other team breaks quickly, and what happens each time the ball is lost. The aim is to see whether that "
+                "changes after half-time, and whether it changes before or after a goal goes in.")
+    if st.session_state.pop("saved", None):
+        st.success("Saved. Your team will see it when they refresh.")
+    C = store.optional("phases.csv").reindex(columns=phases.SAVED)
+    held = st.session_state.get("phase_try")
+    if held is not None:
+        st.warning("Showing counts from the file you just uploaded, which aren't saved yet.")
+        C = pd.concat([C[~C["date"].isin(held["date"])], held], ignore_index=True)
+    for k_ in ("half", "seconds", "times"):
+        C[k_] = pd.to_numeric(C[k_], errors="coerce")
+    known = G.assign(date=G["date"].dt.strftime("%Y-%m-%d"))[["date", "back", "opponent"]]
+    C = C.merge(known, on="date", how="inner")
+    C = C[C["back"].notna()]
+    if C.empty:
+        st.info("No event data yet. This page needs a list of timed touches for both teams. Upload one below.")
+    else:
+        w = st.radio("Score at the time", ["Any score", "Level or ahead", "Behind"], horizontal=True, key="phase_score")
+        X = C if w == "Any score" else C[C["score"] == "Behind"] if w == "Behind" else C[C["score"] != "Behind"]
+        X = X.assign(Half=X["half"].map({1: "First", 2: "Second"})).rename(columns={"back": "Back line"}).sort_values(["Back line", "half"])
+        cmp_ = phases.compare(X, ["Back line", "Half"])
+        if cmp_.empty:
+            st.info("No play at that score in these games.")
+        else:
+            st.subheader("Fast defences by half")
+            st.altair_chart(cfg(alt.Chart(cmp_).mark_bar(cornerRadiusEnd=3).encode(
+                x=alt.X("Fast defences per 30:Q", title="fast defences per 30 minutes of ball in play", axis=alt.Axis(tickMinStep=1)),
+                y=alt.Y("Half:N", title=None, sort=["First", "Second"]),
+                color=alt.Color("Back line:N", title=None, scale=BACK, legend=None),
+                row=alt.Row("Back line:N", title=None, header=alt.Header(labelColor=T("ink"), labelFontSize=13, labelAngle=0, labelAlign="left")),
+                tooltip=["Back line", "Half", "Games", alt.Tooltip("Ball in play (min):Q", format=".0f"), "Fast defences",
+                         alt.Tooltip("Fast defences per 30:Q", format=".1f")]).properties(height=70)), width="stretch")
+            f1 = st.column_config.NumberColumn(format="%.1f")
+            st.dataframe(cmp_, hide_index=True, width="stretch", column_config={c_: f1 for c_ in cmp_ if "per 30" in c_} | {
+                c_: st.column_config.NumberColumn(format="%.0f") for c_ in ("Ball in play (min)", "Our share of the ball %")})
+            if (cmp_["Ball in play (min)"] < 30).any():
+                st.caption("Some rows have under 30 minutes of ball in play, so a single break moves the rate a lot.")
+            st.subheader("Where the time went")
+            q = X.assign(Phase=[p_ if t_ == "us" else phases.DEFENDING.get(p_, p_) for p_, t_ in zip(X["phase"], X["team"])])
+            q = q.pivot_table(index="Phase", columns=["Back line", "Half"], values="seconds", aggfunc="sum", fill_value=0)
+            q = (100 * q / q.sum()).round(1)
+            q.columns = [f"{a_}, {b_.lower()} half %" for a_, b_ in q.columns]
+            order_ = [p_ for p_ in phases.PHASES + list(phases.DEFENDING.values()) if p_ in q.index]
+            st.dataframe(q.loc[order_].reset_index(), hide_index=True, width="stretch", height=36 * len(order_) + 40)
+        note("- **Fast defence:** the other team moves the ball more than 45 m up the pitch in under 8 seconds, with at least two touches in "
+             "your half.\n- **Defensive transition:** the first 6 seconds after losing the ball in open play.\n"
+             "- **High, mid and low block:** the other team has the ball in its own half, the next quarter of the pitch, or the last quarter.\n"
+             "- **Score at the time:** choose Level or ahead to see how games looked before the team was chasing. If fast defences rise "
+             "there after half-time, chasing the game isn't the reason.\n"
+             "- Times are estimates, because the ball is assumed to travel straight from one touch to the next.\n"
+             "- The rules come from [Jerome and others, 2024](https://doi.org/10.1002/ejsc.12209). There's no agreed standard for phases. "
+             "That study didn't compare formations.")
+    with st.expander("Add event data"):
+        st.markdown("Upload a CSV with one row for each touch by either team. **Only the counts are saved, never the file itself.**\n\n"
+                    "- `date`: the match date, such as 2026-08-15\n- `half`: 1 or 2\n- `second`: seconds since that half kicked off\n"
+                    "- `team`: us or them\n- `up`: how far up the pitch, from 0 (that team's own goal) to 100 (the goal it's attacking)\n"
+                    "- `kind`: pass, control, shot, restart (any dead-ball kick or throw), out (ball leaves play or the game stops) or goal. "
+                    "For an own goal, put the team that benefits.")
+        up_ = st.file_uploader("Event file", type="csv", key="phase_file")
+        if up_ is not None and st.button("Count the phases", width="stretch"):
+            try:
+                ev = pd.read_csv(up_, dtype=str)
+            except Exception:
+                ev = pd.DataFrame()
+            bad = phases.problems(ev)
+            gone = [] if bad else sorted(set(ev["date"]) - set(ALL["date"].dt.strftime("%Y-%m-%d")))
+            if bad or ev.empty:
+                st.error(" ".join(bad) or "That file couldn't be read as a CSV.")
+            elif gone:
+                st.error("No fixture on these dates: " + ", ".join(gone) + ".")
+            else:
+                st.session_state["phase_try"] = phases.count(ev)
+                st.rerun()
+        if held is not None:
+            c = st.columns(2)
+            if c[0].button("Save the counts", type="primary", width="stretch"):
+                try:
+                    old, v = store.table("phases.csv")
+                except store.StoreError as e_:
+                    st.error(str(e_))
+                else:
+                    del st.session_state["phase_try"]
+                    keep(pd.concat([old[~old["date"].isin(held["date"])], held], ignore_index=True), "phases.csv", v, "Update phase counts")
+                    st.session_state["phase_try"] = held  # only reached if saving failed
+            if c[1].button("Discard", width="stretch"):
+                del st.session_state["phase_try"]
+                st.rerun()
 
 elif page == "Fixture load":
     st.title("Fixture load")
