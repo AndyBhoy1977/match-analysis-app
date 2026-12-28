@@ -95,7 +95,7 @@ def halves_table(m: pd.DataFrame, lead: list[str]):
 
 def show_notes(n: pd.DataFrame):
     """Written notes, findings first. They are the team's own words, so no HTML is allowed through."""
-    for kind, mark in (("Finding", ""), ("Caution", "Be careful: "), ("Question", "Still open: ")):
+    for kind, mark in (("Finding", ""), ("Caution", "Be careful: "), ("Question", "Still open: "), ("Next step", "Next: ")):
         for _, q in n[n["kind"] == kind].iterrows():
             st.markdown(f"**{mark}{q['title']}**  \n{q['note']}")
 
@@ -133,6 +133,13 @@ if pick is not None:
     G = G[G["competition"].isin(pick)]
 if venue != "All":
     G = G[G["venue"] == venue.lower()]
+used = [t for t in data.TAGS if G["tags"].map(lambda v: t in data.tag_list(v)).any()]
+if used and page in GAME_PAGES + ("Comparison overview",):
+    skip = st.sidebar.multiselect("Leave out games tagged", used, key="skip", help="See whether a pattern holds without unusual games")
+    before = len(G)
+    G = G[~G["tags"].map(lambda v: bool(set(skip) & set(data.tag_list(v))))]
+    if skip:
+        st.sidebar.caption(f"{before - len(G)} games left out.")
 SHAPED = G[G["back"].notna()]
 c = st.sidebar.columns(2)
 if c[0].button("Refresh", width="stretch", help="Load changes your teammates have saved"):
@@ -226,6 +233,20 @@ elif page == "Comparison overview":
                "don't, so check them against the tables as games come in.")
     D = G[G["field_tilt"].notna()].iloc[::-1]
     NOTES = data.clean_notes(store.optional("notes.csv"))
+    league = G["competition"].mode().get(0)
+    S = data.story(G[G["competition"] == league])
+    if S:
+        a_, b_ = S["Back three"], S["Back four"]
+        st.subheader("The story in three lines")
+        st.markdown(f"**What happened:** {TEAM} conceded after half-time in {a_['hit']} of {a_['games']} {league} games they started with a "
+                    f"back three, and {b_['hit']} of {b_['games']} with a back four.")
+        st.markdown(f"**Why it matters:** back-three games brought {a_['points']:.2f} points a game, against {b_['points']:.2f} with a back "
+                    f"four. In the back-three games, {a_['first']} goals went in before half-time and {a_['second']} after.")
+        nx = NOTES[(NOTES["kind"] == "Next step") & (NOTES["date"] == "")]
+        st.markdown("**What to try next:** " + (nx.iloc[-1]["note"] if len(nx) else "nothing written yet. Add a note with the type Next step."))
+        few = [b.lower() for b in S if data.sample(S[b]["games"])]
+        st.caption(("Few games with a " + " and a ".join(few) + ", so be careful. " if few else "") +
+                   "The first two lines update with each result. This is the starting shape, and a pattern isn't a cause.")
     st.subheader("Side by side")
     if D.empty:
         st.info("No detailed stats yet. Add final-third passes and your other measures under Add a match.")
@@ -238,7 +259,7 @@ elif page == "Comparison overview":
                           "xG per shot": num("xg") / num("shots").where(num("shots") > 0),
                           "Shots": num("shots"), "Shots against": num("opp_shots"),
                           "Distance (km)": num("distance_km"), "Sprints": num("sprints"),
-                          "Competition": D["competition"]})
+                          "Competition": D["competition"], "Tags": D["tags"].replace("", None)})
         t = t.dropna(axis=1, how="all")
         two = {c: st.column_config.NumberColumn(format="%.2f") for c in ("xG for", "xG against", "xG per shot")}
         one = {c: st.column_config.NumberColumn(format="%.1f") for c in ("Field tilt %", "Distance (km)")}
@@ -254,17 +275,17 @@ elif page == "Comparison overview":
         n_ = by.groupby("back")["Games"].max()
         if HV["date"].nunique() > 1:
             st.markdown("**Averages by back line**")
-            halves_table(by.round(2), ["back", "half", "Games"])
+            by = data.flag_few(by.round(2), by["Games"])
+            halves_table(by, ["back", "half", "Games"] + (["Sample"] if "Sample" in by else []))
         st.caption(f"Half-by-half stats so far: {n_.get('Back three', 0)} back-three and {n_.get('Back four', 0)} back-four games. "
                    "Goals change how both teams play, so check the score at half-time before reading a drop as a cause.")
-    league = G["competition"].mode().get(0)
     odds = data.half_luck(G[G["competition"] == league])
     if odds:
         st.subheader("Could the second-half goals be luck?")
-        t = pd.DataFrame([{"Back line": o["back"], "Games": o["games"], "Conceded, first half": o["first"],
+        t = data.flag_few(pd.DataFrame([{"Back line": o["back"], "Games": o["games"], "Conceded, first half": o["first"],
                            "Conceded, second half": o["second"],
                            "Extra after half-time, per game": f"{o['extra']:+.1f} ({o['range'][0]:+.1f} to {o['range'][1]:+.1f})",
-                           "Luck alone": "less than 1 in 100" if o["p"] < .01 else f"about {100 * o['p']:.0f} in 100"} for o in odds])
+                           "Luck alone": "less than 1 in 100" if o["p"] < .01 else f"about {100 * o['p']:.0f} in 100"} for o in odds]), [o["games"] for o in odds])
         st.dataframe(t, hide_index=True, width="stretch")
         w_ = {o["back"]: o["late"] for o in odds}
         if len(w_) == 2:
@@ -279,7 +300,7 @@ elif page == "Comparison overview":
              "Treat a low number as a reason to look closer, not as proof. The pattern was spotted first and tested afterwards, and "
              "it doesn't say why it happens. Opponents, venue and score aren't accounted for.", "How this works, and its limits")
     st.subheader("What the games say together")
-    whole = NOTES[NOTES["date"] == ""]
+    whole = NOTES[(NOTES["date"] == "") & (NOTES["kind"] != "Next step")]
     if whole.empty:
         st.info("No notes yet.")
     show_notes(whole)
@@ -298,6 +319,21 @@ elif page == "Comparison overview":
         if len(q):
             with st.expander(f"{G.loc[i, 'opponent']} ({G.loc[i, 'venue']}) · {G.loc[i, 'score']} · {G.loc[i, 'date']:%d %b}", expanded=True):
                 show_notes(q)
+    if len(G):
+        with st.expander("Tag a game"):
+            st.markdown("Mark anything that could make a game's numbers unusual. No tag means nobody has marked one, not that it's been checked.")
+            names_ = {i: f"{G.loc[i, 'opponent']} · {G.loc[i, 'date']:%d %b} · {G.loc[i, 'score']}" for i in G.index[::-1]}
+            i_ = st.selectbox("Game", list(names_), format_func=names_.get, key="tag_game")
+            now = [t for t in data.tag_list(G.loc[i_, "tags"]) if t in data.TAGS]
+            got = st.multiselect("Tags", data.TAGS, default=now, key=f"tags_{i_}")
+            if st.button("Save tags", type="primary", width="stretch", disabled=got == now):
+                df = RAW.copy()
+                if "tags" not in df:
+                    df["tags"] = None
+                at = (pd.to_datetime(df["date"], errors="coerce") == G.loc[i_, "date"]) & (df["opponent"] == G.loc[i_, "opponent"])
+                df["tags"] = df["tags"].astype(object)
+                df.loc[at, "tags"] = "; ".join(got)
+                keep(df, what="Tag a game")
     if len(NOTES):
         st.caption(f"Notes last written {pd.to_datetime(NOTES['written'], errors='coerce').max():%d %b %Y}.")
         with st.expander("Add a note"):
@@ -380,10 +416,11 @@ elif page == "Compare":
             X, Y = G[G[by] == ga], G[G[by] == gb]
             rows = [{"Measure": n, ga: fmt(X[k].mean()), gb: fmt(Y[k].mean()),
                      "Difference (A minus B)": "" if pd.isna(X[k].mean() - Y[k].mean()) else f"{X[k].mean() - Y[k].mean():+.2f}",
-                     "Games with data": f"{X[k].count()} v {Y[k].count()}"} for k, n in M.items()]
+                     "Games with data": f"{X[k].count()} v {Y[k].count()}",
+                     "Sample": data.sample(min(X[k].count(), Y[k].count()))} for k, n in M.items()]
             st.markdown(f"**{ga}:** {len(X)} games, {record(X)}. **{gb}:** {len(Y)} games, {record(Y)}.")
             st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=36 * len(rows) + 40)
-            st.caption("Averages per game. Won-drawn-lost is shown above the table.")
+            st.caption(f"Averages per game. Won-drawn-lost is shown above the table. Few games = under {data.FEW} in either group.")
             m = st.selectbox("Show every game for", list(M), format_func=M.get, key="gm",
                              index=list(M).index("ga") if "ga" in M else 0)
             d = pd.concat([X, Y]).dropna(subset=[m]).copy()
@@ -568,7 +605,8 @@ elif page == "Formations":
         halves = SHAPED[SHAPED["ht_ga"].notna()].groupby("back")[["ht_ga", "sh_ga"]].mean().reindex(["Back four", "Back three"]).dropna()
         if len(halves) == 2:
             st.subheader("When are goals conceded?")
-            table(pd.DataFrame({"Group": halves.index, "First half, a game": halves["ht_ga"].round(2),
+            n_ = SHAPED[SHAPED["ht_ga"].notna()]["back"].value_counts().reindex(halves.index)
+            table(pd.DataFrame({"Group": halves.index, "Games": n_.to_numpy(), "First half, a game": halves["ht_ga"].round(2),
                                 "Second half, a game": halves["sh_ga"].round(2)}))
             st.caption("Grouped by starting shape. It may have changed before the second-half goals.")
         st.subheader("Does rest explain it?")
@@ -837,6 +875,8 @@ elif page == "Game by game":
     k[2].metric("Possession", show(r["possession_pct"], "%"),
                 None if pd.isna(r["field_tilt"]) else f"{r['field_tilt']:.1f}% field tilt", delta_color="off", delta_arrow="off")
     k[3].metric("Days since last match", show(f["days_rest"]))
+    if r["tags"]:
+        st.markdown(f"**Tags:** {r['tags'].replace(';', ',')}")
     if isinstance(r["note"], str) and r["note"]:
         st.info(r["note"])
     q = data.clean_notes(store.optional("notes.csv"))
@@ -957,6 +997,8 @@ elif page == "Glossary":
 - **Points a game:** three for a win, one for a draw, divided by games played.
 - **Congested (96 hours):** a game that kicks off less than 96 hours after the last one.
 - **Congested (8 days):** the third game inside eight days, plus any game within three days of a congested one.
+- **Few games:** an average from fewer than five games. Five is a rule of thumb, and more games are always better.
+- **Tags:** marks for games with a red card, a change of shape or anything else unusual. You can leave tagged games out in the sidebar.
 - **How sure can we be?** The app shuffles the results between the two groups 20,000 times and counts how often chance
   alone gives a gap as big as the real one. The rarer that is, the less likely it is to be luck. It says nothing about the cause.
 """)
@@ -997,6 +1039,7 @@ else:
                 c = st.expander(f"Other match stats ({len(EXTRAS)}, all optional)").columns(4)
                 for i, k in enumerate(EXTRAS):
                     more[k] = c[i % 4].number_input(data.nice(k), value=None, key=f"x_{k}")
+            tg = st.multiselect("Tags (optional)", data.TAGS, key="new_tags", help="Anything that could make this game's numbers unusual")
             go_ = st.form_submit_button("Add this match", type="primary", width="stretch")
         if go_:
             wrong = []
@@ -1017,7 +1060,7 @@ else:
                 txt = lambda v: "" if v is None else f"{v:g}"
                 new = {"score": f"{gf}-{ga}", "ht_score": "" if hf is None else f"{hf}-{ha}", "formation": form.strip(),
                        "opponent_formation": oform.strip(), "possession_pct": txt(pos), "shots": txt(sh),
-                       "final_third_passes": txt(ftf), "opp_final_third_passes": txt(fta)} | \
+                       "final_third_passes": txt(ftf), "opp_final_third_passes": txt(fta), "tags": "; ".join(tg)} | \
                       {k: txt(v) for k, v in more.items()}
                 df = raw.copy()
                 if r is None:
@@ -1106,13 +1149,13 @@ else:
                 "Half-by-half stats": "halves.csv"}[what]
         base, ver = store.table(name)
         if name == "fixtures.csv":
-            base = base.assign(**{c_: None for c_ in data.TILT[:2] if c_ not in base})
+            base = base.assign(**{c_: None for c_ in data.TILT[:2] + ["tags"] if c_ not in base})
         if name == "lineups.csv":
             st.caption("Eleven rows per line-up. Order runs from 1 for the goalkeeper, then back to front and left to right.")
         if name == "player_match.csv":
             st.caption("Team is us or them. Across runs 0 to 100 from left to right, and up from 0 at the team's own goal to 100.")
         if name == "notes.csv":
-            st.caption("Leave the date blank for a note about all the games. Type is Finding, Caution or Question.")
+            st.caption("Leave the date blank for a note about all the games. Kind is Finding, Caution, Question or Next step.")
         if name == "availability.csv":
             st.caption("Injury types only. Leave out player names and anything from club medical records.")
         ed = st.data_editor(base.drop(columns=["match_ref"], errors="ignore").fillna(""), num_rows="dynamic", hide_index=True,

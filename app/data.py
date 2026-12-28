@@ -9,6 +9,9 @@ COLUMNS = ["date", "kickoff", "venue", "opponent", "competition", "score", "ht_s
            "opponent_formation", "possession_pct", "shots", "match_ref", "note"]
 # Final-third passes for each team give field tilt. A field_tilt column can be used instead when only the share is known.
 TILT = ["final_third_passes", "opp_final_third_passes", "field_tilt"]
+# Optional column: things about a game that could make its numbers unusual, separated by semicolons.
+TAGS = ["Our red card", "Opponent red card", "Shape changed", "Changed team", "Own goal", "Bad weather or pitch"]
+FEW = 5  # averages from fewer games than this get a warning
 
 
 def _goals(s) -> tuple:
@@ -24,6 +27,22 @@ def back_line(formation) -> str | None:
     """Back three or back four from the first number. Five at the back counts as a back three with wing-backs."""
     f = str(formation or "").strip()
     return {"3": "Back three", "5": "Back three", "4": "Back four"}.get(f[:1])
+
+
+def tag_list(v) -> list[str]:
+    """'Own goal; Shape changed' -> ['Own goal', 'Shape changed']."""
+    return [] if v is None or v != v else [t.strip() for t in str(v).split(";") if t.strip()]
+
+
+def sample(n) -> str:
+    """A warning when an average rests on only a few games."""
+    return "Few games" if n < FEW else ""
+
+
+def flag_few(t: pd.DataFrame, n) -> pd.DataFrame:
+    """The table with a Sample column, but only when at least one row needs the warning."""
+    w = [sample(k) for k in n]
+    return t.assign(Sample=w) if any(w) else t
 
 
 def problems(raw: pd.DataFrame) -> list[str]:
@@ -51,6 +70,9 @@ def problems(raw: pd.DataFrame) -> list[str]:
             x, y = pd.to_numeric(a, errors="coerce"), pd.to_numeric(b, errors="coerce")
             if not (x >= 0 and y >= 0 and x + y > 0):
                 out.append(f"{who}: final-third passes should be whole numbers, 0 or more, and not both 0.")
+        odd = [x for x in tag_list(r.get("tags")) if x not in TAGS]
+        if odd:
+            out.append(f"{who}: tag not recognised: {', '.join(odd)}. Use {', '.join(TAGS)}, with semicolons between them.")
         if t and not 0 <= pd.to_numeric(t, errors="coerce") <= 100:
             out.append(f"{who}: field_tilt should be between 0 and 100.")
     return out
@@ -75,6 +97,7 @@ def prepare(raw: pd.DataFrame) -> pd.DataFrame:
     f["result"] = np.where(d.isna(), None, np.where(d > 0, "Won", np.where(d == 0, "Drawn", "Lost")))
     f["points"] = f["result"].map({"Won": 3, "Drawn": 1, "Lost": 0})
     f["back"] = f["formation"].map(back_line)
+    f["tags"] = f["tags"].map(lambda v: "; ".join(tag_list(v))) if "tags" in f else ""
     # set match_ref for played games as a key
     f["match_ref"] = [f"{x:%Y-%m-%d}" if r else None for x, r in zip(f["date"], f["result"])]
     f["ball"] = np.where(f["possession_pct"].isna(), None, np.where(f["possession_pct"] > 50, "Over 50%",
@@ -96,7 +119,8 @@ def summary(g: pd.DataFrame, by: str, order=None) -> pd.DataFrame:
                      "Points a game": round(d["points"].mean(), 2), "Scored a game": round(d["gf"].mean(), 2),
                      "Conceded a game": round(d["ga"].mean(), 2),
                      "Possession %": round(d["possession_pct"].mean(), 0)})
-    return pd.DataFrame(rows)
+    t = pd.DataFrame(rows)
+    return flag_few(t, t["Games"]) if rows else t
 
 
 def shuffle_test(a, b, n: int = 20000, seed: int = 1) -> float | None:
@@ -167,7 +191,7 @@ def extra_columns(raw: pd.DataFrame) -> list[str]:
     """Columns the user has added that hold numbers, such as xg, ppda or distance_km."""
     out = []
     for c in raw.columns:
-        if c in COLUMNS or c in BUILT_IN or not str(c).strip() or str(c).startswith("Unnamed"):
+        if c in COLUMNS or c in BUILT_IN or c == "tags" or not str(c).strip() or str(c).startswith("Unnamed"):
             continue
         filled = raw[c].dropna().astype(str).str.strip()
         filled = filled[filled != ""]
@@ -191,7 +215,7 @@ def measures(g: pd.DataFrame, extras: list[str]) -> dict:
 
 
 NOTE_COLUMNS = ["date", "kind", "title", "note", "written"]
-NOTE_KINDS = ["Finding", "Caution", "Question"]
+NOTE_KINDS = ["Finding", "Caution", "Question", "Next step"]
 
 
 def clean_notes(n: pd.DataFrame) -> pd.DataFrame:
@@ -263,6 +287,20 @@ def half_luck(g: pd.DataFrame, share: float = .55) -> list[dict]:
     return out
 
 
+def story(g: pd.DataFrame) -> dict | None:
+    """The numbers behind the headline: how often each back line conceded after half-time, and what the games brought."""
+    q = g[g["ht_ga"].notna() & g["back"].notna()]
+    out = {}
+    for b in ("Back three", "Back four"):
+        d = q[q["back"] == b]
+        if d.empty:
+            return None
+        late = d["ga"] - d["ht_ga"]
+        out[b] = {"games": len(d), "hit": int((late > 0).sum()), "first": int(d["ht_ga"].sum()), "second": int(late.sum()),
+                  "points": d["points"].mean()}
+    return out
+
+
 def minutes_table(pm: pd.DataFrame) -> pd.DataFrame:
     """Our players' minutes in each game with player data, one column a game, most minutes first."""
     if any(c not in pm for c in PLAYER_COLUMNS):
@@ -326,7 +364,7 @@ def table_problems(name: str, df: pd.DataFrame) -> list[str]:
             return ["Missing columns: " + ", ".join(miss)]
         t, out = df.fillna("").astype(str), []
         if not t["kind"].isin(NOTE_KINDS).all():
-            out.append("Kind should be Finding, Caution or Question in every row.")
+            out.append("Kind should be Finding, Caution, Question or Next step in every row.")
         if (t["title"].str.strip().eq("") | t["note"].str.strip().eq("")).any():
             out.append("Every row needs a title and a note.")
         for c in ("date", "written"):

@@ -388,3 +388,46 @@ def test_github(monkeypatch):
     with pytest.raises(store.StoreError, match="token") as e:
         store.table("fixtures.csv")
     assert "tok " not in str(e.value) and "me/data" not in str(e.value)
+
+
+def test_story_and_sample():
+    g = data.prepare(pd.DataFrame([dict(date=f"2030-08-0{i}", opponent="A", venue="home", competition="L", kickoff="", possession_pct="", shots="",
+                                        opponent_formation="", match_ref="", note="", score=s, ht_score=h, formation=f)
+                                   for i, s, h, f in ((1, "0-2", "0-1", "3-4-3"), (2, "1-1", "1-1", "3-4-3"), (3, "1-0", "0-0", "4-4-2"))]))
+    s = data.story(g)
+    assert s["Back three"] == {"games": 2, "hit": 1, "first": 2, "second": 1, "points": .5}
+    assert s["Back four"]["hit"] == 0 and data.story(g[g["back"] == "Back four"]) is None
+    assert data.sample(4) and not data.sample(5)
+    assert list(data.summary(g, "back")["Sample"]) == ["Few games"] * 2
+    assert "Sample" not in data.flag_few(pd.DataFrame({"a": [1]}), [5])
+
+
+def test_tags(folder):
+    at = page("Comparison overview")
+    assert not [m for m in at.sidebar.multiselect if m.key == "skip"]
+    before = saved(folder)
+    game = at.selectbox(key="tag_game").value
+    at.multiselect(key=f"tags_{game}").set_value(["Own goal", "Our red card"]).run()
+    press(at, "Save tags")
+    df = saved(folder)
+    hit = df[df["tags"].notna()]
+    assert len(hit) == 1 and set(data.tag_list(hit.iloc[0]["tags"])) == {"Own goal", "Our red card"}
+    pd.testing.assert_frame_equal(df.drop(columns="tags"), before)
+    assert "tags" not in data.extra_columns(df) and not data.problems(df.assign(match_ref=""))
+    assert data.problems(df.assign(match_ref="", tags="Rainbow"))
+    at = page("Compare")
+    n = len(at.selectbox(key="game_a").options)
+    at.multiselect(key="skip").set_value(["Own goal"]).run()
+    assert not at.exception and len(at.selectbox(key="game_a").options) == n - 1
+    at = page("Comparison overview")
+    at.multiselect(key=f"tags_{game}").set_value([]).run()
+    press(at, "Save tags")
+    assert saved(folder)["tags"].isna().all()
+
+
+def test_next_step_note(folder):
+    pd.DataFrame([dict(date="", kind="Next step", title="Video", note="Watch the restarts.", written="2030-08-01")]).to_csv(
+        os.path.join(folder, "notes.csv"), index=False)
+    at = page("Comparison overview")
+    said = [m.value for m in at.markdown if "Watch the restarts." in m.value]
+    assert said == ["**What to try next:** Watch the restarts."]
