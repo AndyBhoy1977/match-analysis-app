@@ -39,6 +39,9 @@ An optional `passes.csv` (columns: `date, half, up, across, end_up, end_across`,
 Pass direction page.
 `phases.csv` (columns: `date, half, score, team, phase, seconds, times`) holds the counts behind Phases of play. Start it with just
 the heading row; the page fills it from an uploaded event file, which is never saved.
+`behind.csv` (columns: `date, half, score, what, side, gap_loss, gap_5s, runs, shots, minutes`) holds the distances and counts behind Space
+behind. Start it with just the heading row; the page fills it from SkillCorner-format files, which are never saved. Until then the page
+shows an example worked out from [SkillCorner Open Data](https://github.com/SkillCorner/opendata) (see `app/example_behind_LICENCE.txt`).
 Changes save to the private repository straight away, and each save is kept in its history.
 If two people save at once, the second is asked to refresh rather than overwriting the first.
 

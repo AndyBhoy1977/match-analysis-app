@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import html
 import io
+import os
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 import yaml
 
-from app import data, look, passes, phases, pitch, schedule, store
+from app import behind, data, look, passes, phases, pitch, schedule, store
 from app.look import T
 
 st.set_page_config(page_title="Match analysis", page_icon="⚽", layout="wide")
@@ -93,6 +94,16 @@ def halves_table(m: pd.DataFrame, lead: list[str]):
         {"Game": st.column_config.TextColumn(pinned=True)} if "Game" in t else {}))
 
 
+def half_bars(t: pd.DataFrame, value: str, title: str, tips: list):
+    """One bar for each back line and half. Not split into panels, because those don't shrink to fit a phone."""
+    t = t.assign(row=t["Back line"] + ", " + t["Half"].str.lower() + " half")
+    st.altair_chart(cfg(alt.Chart(t).mark_bar(cornerRadiusEnd=3).encode(
+        x=alt.X(f"{value}:Q", title=title, axis=alt.Axis(tickCount=5)),
+        y=alt.Y("row:N", title=None, sort=list(t["row"]), axis=alt.Axis(labelColor=T("ink"), labelLimit=200)),
+        color=alt.Color("Back line:N", title=None, scale=BACK, legend=None),
+        tooltip=["Back line", "Half"] + tips).properties(height=48 * len(t) + 40)), width="stretch")
+
+
 def show_notes(n: pd.DataFrame):
     """Written notes, findings first. They are the team's own words, so no HTML is allowed through."""
     for kind, mark in (("Finding", ""), ("Caution", "Be careful: "), ("Question", "Still open: "), ("Next step", "Next: ")):
@@ -115,12 +126,12 @@ ALL["rest"] = ALL["days_rest"].map(lambda d: None if pd.isna(d) else "4 days or 
 
 st.sidebar.title("Match analysis")
 PAGES = ["Start here", "Comparison overview", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play",
-         "Fixture load", "Game by game",
+         "Space behind", "Fixture load", "Game by game",
          "Squad minutes", "Availability",
          "Glossary"]
 page = st.sidebar.radio("Page", PAGES, key="page")
 
-GAME_PAGES = ("Start here", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Game by game")
+GAME_PAGES = ("Start here", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Space behind", "Game by game")
 if page in GAME_PAGES:
     comps = list(dict.fromkeys(ALL.loc[ALL["result"].notna(), "competition"]))
     pick = st.sidebar.multiselect("Competitions", comps, default=["League One"] if "League One" in comps else comps,
@@ -750,13 +761,8 @@ elif page == "Phases of play":
             st.info("No play at that score in these games.")
         else:
             st.subheader("Fast defences by half")
-            st.altair_chart(cfg(alt.Chart(cmp_).mark_bar(cornerRadiusEnd=3).encode(
-                x=alt.X("Fast defences per 30:Q", title="fast defences per 30 minutes of ball in play", axis=alt.Axis(tickMinStep=1)),
-                y=alt.Y("Half:N", title=None, sort=["First", "Second"]),
-                color=alt.Color("Back line:N", title=None, scale=BACK, legend=None),
-                row=alt.Row("Back line:N", title=None, header=alt.Header(labelColor=T("ink"), labelFontSize=13, labelAngle=0, labelAlign="left")),
-                tooltip=["Back line", "Half", "Games", alt.Tooltip("Ball in play (min):Q", format=".0f"), "Fast defences",
-                         alt.Tooltip("Fast defences per 30:Q", format=".1f")]).properties(height=70)), width="stretch")
+            half_bars(cmp_, "Fast defences per 30", "per 30 minutes of ball in play", [
+                "Games", alt.Tooltip("Ball in play (min):Q", format=".0f"), "Fast defences", alt.Tooltip("Fast defences per 30:Q", format=".1f")])
             f1 = st.column_config.NumberColumn(format="%.1f")
             st.dataframe(cmp_, hide_index=True, width="stretch", column_config={c_: f1 for c_ in cmp_ if "per 30" in c_} | {
                 c_: st.column_config.NumberColumn(format="%.0f") for c_ in ("Ball in play (min)", "Our share of the ball %")})
@@ -777,7 +783,7 @@ elif page == "Phases of play":
              "- Times are estimates, because the ball is assumed to travel straight from one touch to the next.\n"
              "- The rules come from [Jerome and others, 2024](https://doi.org/10.1002/ejsc.12209). There's no agreed standard for phases. "
              "That study didn't compare formations.")
-    with st.expander("Add event data"):
+    with st.expander("Add event data", expanded=held is not None):
         st.markdown("Upload a CSV with one row for each touch by either team. **Only the counts are saved, never the file itself.**\n\n"
                     "- `date`: the match date, such as 2026-08-15\n- `half`: 1 or 2\n- `second`: seconds since that half kicked off\n"
                     "- `team`: us or them\n- `up`: how far up the pitch, from 0 (that team's own goal) to 100 (the goal it's attacking)\n"
@@ -811,6 +817,107 @@ elif page == "Phases of play":
                     st.session_state["phase_try"] = held  # only reached if saving failed
             if c[1].button("Discard", width="stretch"):
                 del st.session_state["phase_try"]
+                st.rerun()
+
+elif page == "Space behind":
+    st.title("Space behind")
+    st.markdown("When the ball is lost, how far ahead of the centre-backs are the full-backs or wing-backs? And how often do opponents run in "
+                "behind? The aim is to see whether either changes after half-time.")
+    if st.session_state.pop("saved", None):
+        st.success("Saved. Your team will see it when they refresh.")
+    B = store.optional("behind.csv").reindex(columns=behind.SAVED)
+    held = st.session_state.get("behind_try")
+    if held is not None:
+        st.warning("Showing a match you've just measured, which isn't saved yet.")
+        B = pd.concat([B[~B["date"].isin(held["date"])], held], ignore_index=True)
+    known = G.assign(date=G["date"].dt.strftime("%Y-%m-%d"))[["date", "back"]]
+    demo = B.empty
+    if demo:
+        st.info(f"No tracking data for {TEAM} yet, so this shows an example from 20 open A-League matches. It says nothing about your team.")
+        B = pd.read_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app", "example_behind.csv"), dtype=str)
+    else:
+        B = B.merge(known, on="date", how="inner")
+        B = B[B["back"].notna()]
+    w = st.radio("Score at the time", ["Any score", "Level or ahead", "Behind"], horizontal=True, key="behind_score")
+    X = B if w == "Any score" else B[B["score"] == "Behind"] if w == "Behind" else B[B["score"] != "Behind"]
+    t = behind.compare(*behind.unpack(X)) if len(X) else pd.DataFrame()
+    if t.empty:
+        st.info("Nothing to show for these filters.")
+    else:
+        t["Half"] = t["half"].map({1: "First", 2: "Second"})
+        t = t.rename(columns={"back": "Back line"})
+        st.subheader("Distance ahead of the centre-backs when the ball is lost")
+        half_bars(t.dropna(subset=["gap_loss"]), "gap_loss", "metres ahead (middle value)", [
+            alt.Tooltip("gap_loss:Q", title="Metres ahead", format=".1f"), alt.Tooltip("moments:Q", title="Measurements")])
+        st.subheader("Opponents' runs in behind")
+        half_bars(t.dropna(subset=["runs_per_10"]), "runs_per_10", "per 10 minutes of their possession", [
+            alt.Tooltip("runs_per_10:Q", title="Runs per 10 minutes", format=".1f"), alt.Tooltip("runs:Q", title="Runs")])
+        show = data.flag_few(t, t["games"].fillna(0))
+        show = show[["Back line", "Half", "games"] + (["Sample"] if "Sample" in show else []) +
+                    ["gap_loss", "gap_5s", "moments", "runs_per_10", "runs", "shots", "minutes"]].rename(columns={
+            "games": "Games", "gap_loss": "Ahead at the loss (m)", "gap_5s": "Ahead 5 s later (m)", "moments": "Measurements",
+            "runs_per_10": "Runs in behind per 10", "runs": "Runs in behind", "shots": "Of those, led to a shot", "minutes": "Opponent possession (min)"})
+        st.dataframe(show, hide_index=True, width="stretch", column_config={c_: st.column_config.NumberColumn(format="%.1f") for c_ in (
+            "Ahead at the loss (m)", "Ahead 5 s later (m)", "Runs in behind per 10")} | {
+            "Opponent possession (min)": st.column_config.NumberColumn(format="%.0f")})
+        st.caption("Each loss is measured once for each wide defender. Measurements from one game are related, so look at the number of games first.")
+    if demo:
+        st.caption("Example worked out from [SkillCorner Open Data](https://github.com/SkillCorner/opendata) (MIT licence).")
+    note("- **Loss:** the other team wins the ball in open play and still has it 5 seconds later. Quick scrambles are left out.\n"
+         "- **Ahead of the centre-backs:** metres up the pitch from the average position of the centre-backs. Below zero means behind them. "
+         "It's the middle value, so half were higher and half were lower.\n"
+         "- **Runs in behind:** opponents' off-ball runs that the data supplier labels that way.\n"
+         "- **High isn't wrong.** A wing-back may be high because he's been told to be, and someone may be covering.\n"
+         "- **Playing roles** come from the data supplier and stay the same all game, so a change of shape won't show. Use tags for that.\n"
+         "- Pick Level or ahead to leave out the time spent chasing the game.\n"
+         "- The question comes from [Yiannis Kastritis's project](https://github.com/YIANNIS4/fullback-recovery-open-data). The rules here are "
+         "simpler and aren't the same as his.")
+    with st.expander("Add tracking data", expanded=held is not None):
+        st.markdown("This reads **SkillCorner's format**: three files for each match. Another supplier's files will need converting first. "
+                    "**Only distances and counts are saved, with no player names. The files aren't kept.** Check your data agreement allows "
+                    "that, and allows uploading the files here.")
+        c = st.columns(3)
+        f1_ = c[0].file_uploader("Match details (.json)", type="json", key="b_meta")
+        f2_ = c[1].file_uploader("Events (.csv)", type="csv", key="b_events")
+        f3_ = c[2].file_uploader("Tracking (.jsonl)", type="jsonl", key="b_track")
+        if f1_ is not None and f2_ is not None and f3_ is not None:
+            try:
+                M_ = behind.details(f1_.getvalue())
+                played = {f"{r_.opponent} · {r_.date:%d %b %Y}": f"{r_.date:%Y-%m-%d}" for r_ in ALL[ALL["result"].notna()].iloc[::-1].itertuples()}
+                c = st.columns(2)
+                which_ = c[0].selectbox("Which game is this?", list(played), key="b_game")
+                us_ = c[1].selectbox(f"Which team is {TEAM}?", list(M_["teams"]), format_func=M_["teams"].get, key="b_us")
+                if st.button("Measure this match", width="stretch"):
+                    try:
+                        ev_ = pd.read_csv(f2_, low_memory=False)
+                    except Exception:
+                        raise behind.Unreadable("The events file couldn't be read as a CSV.") from None
+                    f3_.seek(0)
+                    with st.spinner("Reading the tracking file"):
+                        a_, b_, n_ = behind.measure(M_, ev_, f3_, us_, played[which_])
+                    if a_.empty and b_.empty:
+                        raise behind.Unreadable("Nothing could be measured in this match.")
+                    st.session_state["behind_try"] = behind.pack(a_, b_)
+                    st.session_state["behind_tally"] = n_
+                    st.rerun()
+            except behind.Unreadable as e_:
+                st.error(str(e_))
+        if held is not None:
+            n_ = st.session_state.get("behind_tally", {})
+            st.markdown(f"**{n_.get('losses', 0)} losses found.** {n_.get('unusable', 0)} couldn't be measured, usually because fewer than two "
+                        "centre-backs or no wide defender were labelled.")
+            c = st.columns(2)
+            if c[0].button("Save the measurements", type="primary", width="stretch"):
+                try:
+                    old, v = store.table("behind.csv")
+                except store.StoreError as e_:
+                    st.error(str(e_))
+                else:
+                    del st.session_state["behind_try"]
+                    keep(pd.concat([old[~old["date"].isin(held["date"])], held], ignore_index=True), "behind.csv", v, "Update space behind")
+                    st.session_state["behind_try"] = held  # only reached if saving failed
+            if c[1].button("Discard", width="stretch"):
+                del st.session_state["behind_try"]
                 st.rerun()
 
 elif page == "Fixture load":
@@ -997,6 +1104,7 @@ elif page == "Glossary":
 - **Points a game:** three for a win, one for a draw, divided by games played.
 - **Congested (96 hours):** a game that kicks off less than 96 hours after the last one.
 - **Congested (8 days):** the third game inside eight days, plus any game within three days of a congested one.
+- **Space behind:** how far full-backs or wing-backs are ahead of the centre-backs when the ball is lost.
 - **Few games:** an average from fewer than five games. Five is a rule of thumb, and more games are always better.
 - **Tags:** marks for games with a red card, a change of shape or anything else unusual. You can leave tagged games out in the sidebar.
 - **How sure can we be?** The app shuffles the results between the two groups 20,000 times and counts how often chance

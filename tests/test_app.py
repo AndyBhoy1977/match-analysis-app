@@ -1,4 +1,6 @@
 import base64
+import io
+import json
 import os
 import sys
 
@@ -11,10 +13,10 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import make_sample
-from app import data, passes, phases, pitch, schedule, store
+from app import behind, data, passes, phases, pitch, schedule, store
 
 APP = os.path.join(ROOT, "streamlit_app.py")
-PAGES = ["Start here", "Comparison overview", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Fixture load", "Game by game", "Squad minutes",
+PAGES = ["Start here", "Comparison overview", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Space behind", "Fixture load", "Game by game", "Squad minutes",
          "Availability", "Glossary", "Add a match"]
 
 
@@ -431,3 +433,66 @@ def test_next_step_note(folder):
     at = page("Comparison overview")
     said = [m.value for m in at.markdown if "Watch the restarts." in m.value]
     assert said == ["**What to try next:** Watch the restarts."]
+
+
+def tracked(order=1):
+    """One made-up match. Us = team 1 at home, attacking right in the first half. Left-back 12 m ahead of the centre-backs, then 4 m."""
+    role = {1: (1, "GK"), 2: (1, "LCB"), 3: (1, "RCB"), 4: (1, "LB"), 9: (2, "CF")}
+    meta = {"home_team": {"id": 1, "short_name": "Us"}, "away_team": {"id": 2, "short_name": "Them"},
+            "home_team_side": ["left_to_right", "right_to_left"],
+            "players": [{"id": k, "team_id": t, "player_role": {"acronym": a}} for k, (t, a) in role.items()]}
+    base = dict(event_type="player_possession", event_subtype=None, team_score=0, opponent_team_score=0, game_interruption_before=None,
+                game_interruption_after=None, lead_to_shot=False)
+    ev = [base | dict(frame_start=a, frame_end=b, period=p, team_id=t) | x for a, b, p, t, x in (
+        (10, 100, 1, 1, {}), (110, 200, 1, 2, {}),                               # a loss that counts
+        (210, 220, 1, 1, {}), (225, 240, 1, 2, {}),                              # they lose it again too soon
+        (250, 300, 1, 1, {"game_interruption_after": "throw_in_against"}), (400, 500, 1, 2, {"game_interruption_before": "throw_in_for"}),
+        (1000, 1100, 2, 1, {"team_score": 1}), (1110, 1200, 2, 2, {"opponent_team_score": 1}))]
+    ev.append(base | dict(event_type="off_ball_run", event_subtype="behind", frame_start=120, frame_end=130, period=1, team_id=2, lead_to_shot=True))
+    ev.append(base | dict(event_type="off_ball_run", event_subtype="behind", frame_start=20, frame_end=30, period=1, team_id=1))
+    ev.append(base | dict(event_type="off_ball_run", event_subtype="support", frame_start=120, frame_end=130, period=1, team_id=2))
+    lines = []
+    for f in range(1300):
+        way = 1 if f < 900 else -1
+        ahead = 12 if f in (110, 1110) else 4
+        x = {1: -45, 2: -21, 3: -19, 4: -20 + ahead, 9: 0}
+        lines.append(json.dumps({"frame": f, "player_data": [{"player_id": k, "x": way * v, "y": 0} for k, v in x.items()]}))
+    return json.dumps(meta).encode(), pd.DataFrame(ev).to_csv(index=False).encode(), "\n".join(lines).encode()
+
+
+def test_space_behind_rules():
+    a, b, c = tracked()
+    m, e = behind.details(a), pd.read_csv(io.BytesIO(b))
+    g, r, n = behind.measure(m, e, io.BytesIO(c), 1, "2030-01-01")
+    assert n == {"losses": 2, "unusable": 0}
+    assert g[["half", "score", "side", "gap_loss", "gap_5s"]].values.tolist() == [[1, "Level", "Left", 12, 4], [2, "Ahead", "Left", 12, 4]]
+    assert r[["half", "score", "runs", "shots"]].values.tolist() == [[1, "Level", 1, 1], [2, "Ahead", 0, 0]]
+    back = behind.unpack(pd.read_csv(io.StringIO(behind.pack(g, r).to_csv(index=False)), dtype=str))
+    assert back[0]["gap_loss"].tolist() == [12, 12] and back[1]["runs"].sum() == 1
+    assert behind.measure(m, e, io.BytesIO(c), 2, "2030-01-01")[0].empty
+    for bad in (b"{}", b"nope"):
+        with pytest.raises(behind.Unreadable):
+            behind.details(bad)
+    with pytest.raises(behind.Unreadable):
+        behind.measure(m, e.drop(columns="period"), io.BytesIO(c), 1, "x")
+    with pytest.raises(behind.Unreadable):
+        behind.measure(m, e, io.BytesIO(b"x,y\n1,2"), 1, "x")
+
+
+def test_space_behind_page(folder):
+    at = page("Space behind")
+    assert "example" in at.info[0].value and len(at.dataframe[0].value) == 4
+    pd.DataFrame(columns=behind.SAVED).to_csv(folder / "behind.csv", index=False)
+    files = tracked()
+    for w, (n, t) in enumerate((("m.json", "application/json"), ("e.csv", "text/csv"), ("t.jsonl", "application/jsonl"))):
+        at.file_uploader[w].upload(n, files[w], t)
+    at.run()
+    assert not at.exception
+    press(at, "Measure this match")
+    assert at.warning and not at.info
+    press(at, "Save the measurements")
+    assert at.success and not at.warning
+    kept = pd.read_csv(folder / "behind.csv")
+    assert kept.columns.tolist() == behind.SAVED and (kept["what"] == "gap").sum() == 2
+    at.radio(key="behind_score").set_value("Behind").run()
+    assert not at.exception
