@@ -5,3 +5,4 @@ data/
 *.csv
 *.xlsx
 settings.yaml
+!app/example_behind.csv
