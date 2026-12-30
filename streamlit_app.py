@@ -11,7 +11,7 @@ import pandas as pd
 import streamlit as st
 import yaml
 
-from app import behind, data, look, passes, phases, pitch, schedule, store
+from app import behind, data, look, passes, phases, pitch, schedule, store, timeline
 from app.look import T
 
 st.set_page_config(page_title="Match analysis", page_icon="⚽", layout="wide")
@@ -126,13 +126,13 @@ ALL["days_rest"] = _f["days_rest"].to_numpy()
 ALL["rest"] = ALL["days_rest"].map(lambda d: None if pd.isna(d) else "4 days or fewer" if d <= 4 else "5 days or more")
 
 st.sidebar.title("Match analysis")
-PAGES = ["Start here", "Comparison overview", "Add a match", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play",
+PAGES = ["Start here", "Comparison overview", "Add a match", "Timeline", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play",
          "Space behind", "Fixture load", "Game by game",
          "Squad minutes", "Availability",
          "Glossary"]
 page = st.sidebar.radio("Page", PAGES, key="page")
 
-GAME_PAGES = ("Start here", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Space behind", "Game by game")
+GAME_PAGES = ("Start here", "Timeline", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Space behind", "Game by game")
 if page in GAME_PAGES:
     comps = list(dict.fromkeys(ALL.loc[ALL["result"].notna(), "competition"]))
     pick = st.sidebar.multiselect("Competitions", comps, default=["League One"] if "League One" in comps else comps,
@@ -827,6 +827,94 @@ elif page == "Phases of play":
                 del st.session_state["phase_try"]
                 st.rerun()
 
+elif page == "Timeline":
+    st.title("Timeline")
+    st.markdown("When the shots and goals happen. This checks whether opponents create more after half-time, or just score more.")
+    if st.session_state.pop("saved", None):
+        st.success("Saved. Your team will see it when they refresh.")
+    raw_ = store.optional("timeline.csv").reindex(columns=timeline.COLUMNS)
+    t = timeline.prepare(raw_) if len(raw_) else pd.DataFrame()
+    known = G.assign(date=G["date"].dt.strftime("%Y-%m-%d"))[["date", "back", "opponent", "score", "ht_score", "venue"]]
+    t = t.merge(known, on="date", how="inner") if len(t) else t
+    if t.empty:
+        st.info("No timed events for these games yet. Upload some below.")
+    else:
+        t["Half"] = t["half"].map({1: "First", 2: "Second"})
+        H = t[t["back"].notna()].rename(columns={"back": "Back line"}).sort_values(["Back line", "half", "date"], kind="stable")
+        num = lambda f_, *c_: {k: st.column_config.NumberColumn(format=f_) for k in c_}
+        if len(H):
+            st.subheader("More shots, or more goals?")
+            a_ = timeline.rates(H, ["Back line", "Half"])
+            half_bars(a_, "Shots against per 45", "shots against per 45 minutes", ["Games", "Shots against", alt.Tooltip("Shots against per 45:Q", format=".1f")])
+            half_bars(a_, "Goals against", "goals against", ["Games", "Goals against"])
+            a_["Shots that went in %"] = 100 * a_["Scored from those shots"] / a_["Shots against"].where(a_["Shots against"] > 0)
+            a_ = data.flag_few(a_, a_["Games"])
+            st.dataframe(a_[["Back line", "Half", "Games"] + (["Sample"] if "Sample" in a_ else []) + ["Shots against", "Shots against per 45", "Goals against",
+                         "Shots that went in %", "Shots for per 45"]], hide_index=True, width="stretch",
+                         column_config=num("%.1f", "Shots against per 45", "Shots for per 45") | num("%.0f%%", "Shots that went in %"))
+            st.caption("Goals against includes own goals, which aren't shots.")
+            st.subheader("After half-time, by the score at the time")
+            b_ = timeline.rates(H[H["half"] == 2], ["Back line", "state"]).rename(columns={"state": "Score at the time"})
+            b_["o"] = b_["Score at the time"].map({k: i for i, k in enumerate(timeline.STATES)})
+            b_ = b_.sort_values(["Back line", "o"])
+            st.dataframe(b_[["Back line", "Score at the time", "Minutes", "Shots against per 45", "Goals against", "Goals for", "Games"]], hide_index=True,
+                         width="stretch", column_config=num("%.1f", "Shots against per 45") | num("%.0f", "Minutes"))
+            L_ = timeline.leads(H).merge(known[["date", "back", "score"]], on="date")
+            for bk_, q in L_[L_["led"]].groupby("back"):
+                won_ = sum(int(x.split("-")[0]) > int(x.split("-")[1]) for x in q["score"])
+                st.markdown(f"**{bk_}:** led at some point after half-time in {len(q)} games, conceded while leading in {int(q['conceded'].sum())}, won {won_}.")
+            st.subheader("When goals go in against us")
+            z = H[H["scored"] & (H["team"] == "them")].groupby(["Back line", "spell"]).size().reindex(
+                pd.MultiIndex.from_product([sorted(H["Back line"].unique()), timeline.SPELLS], names=["Back line", "spell"]), fill_value=0).rename("Goals").reset_index()
+            st.altair_chart(cfg(alt.Chart(z).mark_bar(cornerRadiusEnd=3).encode(
+                x=alt.X("spell:N", title="minute (stoppage time goes in 31-45 and 76-90)", sort=timeline.SPELLS, axis=alt.Axis(labelAngle=0)),
+                xOffset=alt.XOffset("Back line:N"), y=alt.Y("Goals:Q", title="goals against", axis=alt.Axis(tickMinStep=1)),
+                color=alt.Color("Back line:N", title=None, scale=BACK, legend=alt.Legend(orient="top")), tooltip=["Back line", "spell", "Goals"]).properties(height=240)),
+                width="stretch")
+            n_ = H.groupby("Back line")["date"].nunique()
+            st.caption("Totals, not averages: " + ", ".join(f"{v} {k.lower()} games" for k, v in n_.items()) + ".")
+        st.subheader("One game")
+        names_ = {r_.date: f"{r_.opponent} ({'h' if r_.venue == 'home' else 'a'}) {r_.score} · {pd.Timestamp(r_.date):%d %b}"
+                  for r_ in known.iloc[::-1].itertuples() if r_.date in set(t["date"])}
+        d_ = st.selectbox("Game", list(names_), format_func=names_.get, key="tl_game", label_visibility="collapsed")
+        q = t[(t["date"] == d_) & (t["shot"] | t["scored"] | (t["kind"] == "red card"))]
+        q = q.assign(Team=q["team"].map({"us": TEAM, "them": names_[d_].split(" (")[0]}), Event=q["kind"].str.capitalize(),
+                     Minute=q["minute"].astype(str) + q["clock"].sub(q["minute"]).map(lambda v: f"+{v}" if v else ""),
+                     Type=q["kind"].map(lambda v: "Goal" if v in timeline.GOALS else "Red card" if v == "red card" else "Shot"))
+        st.altair_chart(cfg(alt.Chart(q).mark_point(filled=True, opacity=.85).encode(
+            x=alt.X("minute:Q", title="minute", scale=alt.Scale(domain=[0, 90]), axis=alt.Axis(values=[0, 15, 30, 45, 60, 75, 90])),
+            y=alt.Y("Team:N", title=None, sort=[TEAM]), size=alt.Size("Type:N", scale=alt.Scale(domain=["Shot", "Goal", "Red card"], range=[60, 260, 200]), legend=None),
+            shape=alt.Shape("Type:N", title=None, scale=alt.Scale(domain=["Shot", "Goal", "Red card"], range=["circle", "diamond", "square"]), legend=alt.Legend(orient="top")),
+            color=alt.Color("Team:N", scale=alt.Scale(domain=[TEAM, names_[d_].split(" (")[0]], range=[T("one"), T("two")]), legend=None),
+            tooltip=["Team", "Event", "Minute"]).properties(height=170)), width="stretch")
+        st.caption("Stoppage time is shown at 45 and 90.")
+        note("- **Shots that went in:** if shots against stay level but more go in, either the chances got better, the finishing or goalkeeping changed, "
+             "or it's luck. Shot times can't tell you which. You'd need xG for each shot.\n"
+             "- **Score at the time:** teams that are ahead usually face more shots, so compare back lines at the same score.\n"
+             "- **Back line** is the shape at kick-off. It doesn't follow changes during the game.\n"
+             "- Rates use the time played, including stoppage time.\n- The times come from match commentary, so they're to the minute.")
+    with st.expander("Add timed events"):
+        st.markdown("Upload a CSV with these columns: `date, half, minute, added, team, kind, outside_box`. Any game in the file replaces what's saved for that date.\n\n"
+                    f"- `team`: us or them\n- `kind`: {', '.join(timeline.KINDS)}\n- For an own goal, put the team that benefits.\n"
+                    "- Each half needs one `end` row, with stoppage time in `added`.\n\nGoals have to add up to the scores already in the app.")
+        up_ = st.file_uploader("Timed events", type="csv", key="tl_file")
+        if up_ is not None and st.button("Check and save", type="primary", width="stretch"):
+            try:
+                new = pd.read_csv(up_, dtype=str)
+            except Exception:
+                new = pd.DataFrame()
+            ref = ALL.assign(date=ALL["date"].dt.strftime("%Y-%m-%d"))[["date", "score", "ht_score"]]
+            bad = timeline.problems(new, ref) if len(new) else ["That file couldn't be read, or it's empty."]
+            if bad:
+                st.error(" ".join(bad[:5]))
+            else:
+                try:
+                    old, v = store.table("timeline.csv")
+                except store.StoreError as e_:
+                    st.error(str(e_))
+                else:
+                    keep(pd.concat([old[~old["date"].isin(new["date"])], new[timeline.COLUMNS]]).sort_values("date", kind="stable"), "timeline.csv", v, "Update timeline")
+
 elif page == "Space behind":
     st.title("Space behind")
     st.markdown("When the ball is lost, how far ahead of the centre-backs are the full-backs or wing-backs? And how often do opponents run in "
@@ -1112,6 +1200,7 @@ elif page == "Glossary":
 - **Points a game:** three for a win, one for a draw, divided by games played.
 - **Congested (96 hours):** a game that kicks off less than 96 hours after the last one.
 - **Congested (8 days):** the third game inside eight days, plus any game within three days of a congested one.
+- **Timeline:** when each shot and goal happened, and the score at the time.
 - **Space behind:** how far full-backs or wing-backs are ahead of the centre-backs when the ball is lost.
 - **Few games:** an average from fewer than five games. Five is a rule of thumb, and more games are always better.
 - **Tags:** marks for games with a red card, a change of shape or anything else unusual. You can leave tagged games out in the sidebar.

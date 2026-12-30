@@ -13,7 +13,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import make_sample
-from app import behind, data, passes, phases, pitch, schedule, store
+from app import behind, data, passes, phases, pitch, schedule, store, timeline
 
 APP = os.path.join(ROOT, "streamlit_app.py")
 PAGES = ["Start here", "Comparison overview", "Compare", "Pitch", "Formations", "Possession", "Pass direction", "Phases of play", "Space behind", "Fixture load", "Game by game", "Squad minutes",
@@ -507,3 +507,44 @@ def test_normal_benchmark(folder):
     said = [m.value for m in at.markdown if "What's normal" in m.value]
     assert len(said) == 1 and "50% of games" in said[0] and "made-up seasons" in said[0]
     assert [m for m in at.markdown if "60.0% of the time" in m.value]
+
+
+def timed(date="2030-01-01"):
+    rows = [(1, 10, "", "us", "goal"), (1, 40, "", "them", "saved"), (1, 45, 2, "", "end"), (2, 45, "", "them", "missed"), (2, 60, "", "them", "goal"),
+            (2, 70, "", "them", "own goal"), (2, 90, 3, "us", "blocked"), (2, 90, 5, "", "end")]
+    return pd.DataFrame([(date, h, m, a, t, k, "") for h, m, a, t, k in rows], columns=timeline.COLUMNS).astype(str)
+
+
+def test_timeline_rules():
+    t = timed()
+    ref = pd.DataFrame([dict(date="2030-01-01", score="1-2", ht_score="1-0")])
+    assert not timeline.problems(t, ref)
+    assert timeline.problems(t, ref.assign(score="1-1")) and timeline.problems(t, ref.assign(ht_score="0-0"))
+    assert timeline.problems(t, ref.assign(date="2030-01-02")) and timeline.problems(t[t["kind"] != "end"], ref)
+    assert len(timeline.problems(t.assign(half="3", minute="200", kind="x", team="y"), ref)) == 4
+    p = timeline.prepare(t)
+    assert p["state"].tolist() == ["Level", "Ahead", "Ahead", "Ahead", "Ahead", "Level", "Behind", "Behind"]
+    assert p.groupby("half")["gone"].sum().to_dict() == {1: 47, 2: 50} and p["spell"].iloc[3] == "46-60"
+    r = timeline.rates(p, ["half"]).set_index("half")
+    assert r.at[2, "Shots against"] == 2 and r.at[2, "Goals against"] == 2 and r.at[2, "Scored from those shots"] == 1
+    assert timeline.leads(p).iloc[0][["led", "conceded"]].tolist() == [True, True]
+
+
+def test_timeline_page(folder):
+    d = saved(folder)
+    d = d[d["score"].notna() & (d["competition"] == "League")] if (d["competition"] == "League").any() else d[d["score"].notna()]
+    game = d.iloc[-1]
+    pd.DataFrame(columns=timeline.COLUMNS).to_csv(folder / "timeline.csv", index=False)
+    at = page("Timeline")
+    assert any("No timed events" in i.value for i in at.info)
+    a, b = map(int, game["score"].split("-"))
+    x, y = map(int, game["ht_score"].split("-"))
+    rows = [(1, 20, "us")] * x + [(1, 30, "them")] * y + [(2, 60, "us")] * (a - x) + [(2, 70, "them")] * (b - y)
+    f = pd.DataFrame([(game["date"], h, m, "", t, "goal", "") for h, m, t in rows] + [(game["date"], 1, 45, 1, "", "end", ""), (game["date"], 2, 90, 4, "", "end", "")],
+                     columns=timeline.COLUMNS)
+    at.file_uploader[0].upload("t.csv", f.iloc[:-1].to_csv(index=False).encode(), "text/csv").run()
+    press(at, "Check and save")
+    assert "end row" in at.error[0].value
+    at.file_uploader[0].upload("t.csv", f.to_csv(index=False).encode(), "text/csv").run()
+    press(at, "Check and save")
+    assert at.success and not at.exception and len(pd.read_csv(folder / "timeline.csv")) == len(f)
