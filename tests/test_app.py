@@ -496,3 +496,14 @@ def test_space_behind_page(folder):
     assert kept.columns.tolist() == behind.SAVED and (kept["what"] == "gap").sum() == 2
     at.radio(key="behind_score").set_value("Behind").run()
     assert not at.exception
+
+
+def test_normal_benchmark(folder):
+    assert not [m for m in page("Comparison overview").markdown if "What's normal" in m.value]
+    with open(folder / "settings.yaml", "a") as f:
+        f.write("\nnormal:\n  late_share: 0.6\n  late_games: 0.5\n  source: made-up seasons\n")
+    store.refresh()
+    at = page("Comparison overview")
+    said = [m.value for m in at.markdown if "What's normal" in m.value]
+    assert len(said) == 1 and "50% of games" in said[0] and "made-up seasons" in said[0]
+    assert [m for m in at.markdown if "60.0% of the time" in m.value]

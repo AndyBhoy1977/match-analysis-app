@@ -25,6 +25,7 @@ except store.StoreError as e:
     st.error(str(e))
     st.stop()
 TEAM = SETTINGS.get("team") or "The team"
+NORMAL = SETTINGS.get("normal") or {}  # optional: late_share, late_games and source, measured from past seasons of the league
 look.use(SETTINGS.get("colours"))
 look.css()
 THREE, FOUR = T("one"), T("two")
@@ -253,6 +254,11 @@ elif page == "Comparison overview":
                     f"back three, and {b_['hit']} of {b_['games']} with a back four.")
         st.markdown(f"**Why it matters:** back-three games brought {a_['points']:.2f} points a game, against {b_['points']:.2f} with a back "
                     f"four. In the back-three games, {a_['first']} goals went in before half-time and {a_['second']} after.")
+        if NORMAL.get("late_games"):
+            nm = NORMAL["late_games"]
+            st.markdown(f"**What's normal:** a team concedes after half-time in about {100 * nm:.0f}% of games. That would be about "
+                        f"{nm * a_['games']:.0f} of the {a_['games']} back-three games and {nm * b_['games']:.0f} of the {b_['games']} "
+                        f"back-four games. Source: {NORMAL.get('source', 'not given')}.")
         nx = NOTES[(NOTES["kind"] == "Next step") & (NOTES["date"] == "")]
         st.markdown("**What to try next:** " + (nx.iloc[-1]["note"] if len(nx) else "nothing written yet. Add a note with the type Next step."))
         few = [b.lower() for b in S if data.sample(S[b]["games"])]
@@ -290,7 +296,7 @@ elif page == "Comparison overview":
             halves_table(by, ["back", "half", "Games"] + (["Sample"] if "Sample" in by else []))
         st.caption(f"Half-by-half stats so far: {n_.get('Back three', 0)} back-three and {n_.get('Back four', 0)} back-four games. "
                    "Goals change how both teams play, so check the score at half-time before reading a drop as a cause.")
-    odds = data.half_luck(G[G["competition"] == league])
+    odds = data.half_luck(G[G["competition"] == league], NORMAL.get("late_share", .55))
     if odds:
         st.subheader("Could the second-half goals be luck?")
         t = data.flag_few(pd.DataFrame([{"Back line": o["back"], "Games": o["games"], "Conceded, first half": o["first"],
@@ -307,7 +313,9 @@ elif page == "Comparison overview":
         note(f"This uses every {league} game with a half-time score. The brackets show the likely range (95%), found by resampling whole "
              "games.\n\n**Luck alone** is how often a gap at least this big would turn up if nothing special were happening. It works "
              "game by game, because goals in the same game affect each other. It assumes the half with more goals conceded is the "
-             "second one 55% of the time. That's an assumption, so check it against your league.\n\n"
+             f"second one {100 * NORMAL.get('late_share', .55):.1f}% of the time. " +
+             (f"That's the share of goals scored after half-time in {NORMAL['source']}.\n\n" if NORMAL.get("late_share") and NORMAL.get("source")
+              else "That's an assumption, so check it against your league.\n\n") +
              "Treat a low number as a reason to look closer, not as proof. The pattern was spotted first and tested afterwards, and "
              "it doesn't say why it happens. Opponents, venue and score aren't accounted for.", "How this works, and its limits")
     st.subheader("What the games say together")

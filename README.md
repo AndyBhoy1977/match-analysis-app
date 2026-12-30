@@ -33,6 +33,8 @@ positions and player numbers (columns: `date, team, number, player, on, off, acr
 An optional `notes.csv` (columns: `date, kind, title, note, written`) shows your written notes on the Comparison overview page.
 A note with the kind `Next step` and no date becomes the last line of the three-line story at the top of that page.
 An optional `tags` column in `fixtures.csv` marks unusual games (the allowed tags are listed in `app/data.py`). The sidebar can leave them out.
+An optional `normal:` section in `settings.yaml` holds what's usual in your league: `late_share` (share of goals scored after half-time),
+`late_games` (share of games in which a team concedes after half-time) and `source`.
 An optional `halves.csv` (columns: `date, half`, then any of `possession_pct, xg, opp_xg, shots, opp_shots, big_chances,
 opp_big_chances, final_third_passes, opp_final_third_passes`) adds first half against second half tables.
 An optional `passes.csv` (columns: `date, half, up, across, end_up, end_across`, positions 0 to 100, attacking up) fills the
